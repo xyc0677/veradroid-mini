@@ -579,26 +579,46 @@ readahead_restore() {
 # ---- 交换文件（两级混合虚拟运存：存储转运存，挂在 zRAM 之后作为二层溢流运存）----
 # 物理内存 < 400 MB（256 MB 机型，或用户显式设置 SWAPFILE_MB > 0）且 $SYS ext4 剩余空间 > 512 MB 时，
 # 创建/复用 $SYS/vdswap.img（默认 256 MB，chmod 600，swapon -p 10）。停机时安全 swapoff 并保留文件供下次秒启。
+# 交换文件只能建在 $SYS（ext3 镜像）里，而 swapfile_on 又要求系统盘至少剩
+# SWAPFILE_MIN_FREE_MB 才肯建。所以「想要多大」必须先问「建不建得出来」：
+# 否则 2 GB 机型上 swapfile_mb 一直报 256 MB，启动预检按 280 MB 去卡、实际却
+# 一块都建不出来，于是存储其实够用的机器被预检直接挡在门外（GitHub #65 / PR #12）。
+SWAPFILE_SLACK_MB=24
+SWAPFILE_MIN_FREE_MB=512
+# $SYS 还没挂上或读不到空间时返回真（不判断，保持原值）。
+swapfile_fits() {
+    _sff_want=$1
+    [ "$_sff_want" -gt 0 ] 2>/dev/null || return 1
+    [ -n "${SYS:-}" ] && [ -d "$SYS" ] || return 0
+    _sff_free=$(df -Pm "$SYS" 2>/dev/null | awk 'NR==2{print $4; exit}')
+    [ -n "$_sff_free" ] || _sff_free=$(df -m "$SYS" 2>/dev/null | awk 'NR==2{print $4; exit}')
+    [ -n "$_sff_free" ] 2>/dev/null || return 0
+    _sff_need=$(( _sff_want + SWAPFILE_SLACK_MB ))
+    [ "$_sff_need" -lt "$SWAPFILE_MIN_FREE_MB" ] && _sff_need=$SWAPFILE_MIN_FREE_MB
+    [ "$_sff_free" -ge "$_sff_need" ] 2>/dev/null
+}
+# 只在真能建出来时才报「想要的大小」，否则报 0（= 不建）。
+_sm_emit() { if swapfile_fits "$1"; then echo "$1"; else echo 0; fi; }
 swapfile_mb() {
     case "${SWAPFILE_MB:-auto}" in
         auto)
             _sm_mt=$(awk '/^MemTotal:/{print $2}' /proc/meminfo 2>/dev/null)
             if type single_app_active >/dev/null 2>&1 && single_app_active; then
                 if [ -n "$_sm_mt" ] && [ "$_sm_mt" -lt 350000 ] 2>/dev/null; then
-                    echo 256
+                    _sm_emit 256
                 elif [ -n "$_sm_mt" ] && [ "$_sm_mt" -le 614400 ] 2>/dev/null; then
-                    echo 128
+                    _sm_emit 128
                 else
                     echo 0
                 fi
             elif [ -n "$_sm_mt" ] && [ "$_sm_mt" -lt 400000 ] 2>/dev/null; then
-                echo 256
+                _sm_emit 256
             else
                 echo 0
             fi ;;
         *[!0-9]*|'') echo 0 ;;
         *)
-            if [ "$SWAPFILE_MB" -gt 256 ] 2>/dev/null; then echo 256; else echo "$SWAPFILE_MB"; fi ;;
+            if [ "$SWAPFILE_MB" -gt 256 ] 2>/dev/null; then _sm_emit 256; else _sm_emit "$SWAPFILE_MB"; fi ;;
     esac
 }
 swapfile_on() {
@@ -613,7 +633,7 @@ swapfile_on() {
         rm -f "$_sf"
         _sf_free=$(df -Pm "$SYS" 2>/dev/null | awk 'NR==2{print $4}')
         [ -n "$_sf_free" ] || _sf_free=$(df -m "$SYS" 2>/dev/null | awk 'NR==2{print $4}')
-        if [ -z "$_sf_free" ] || [ "$_sf_free" -le 512 ] 2>/dev/null || [ "$_sf_free" -lt "$_sf_n" ] 2>/dev/null; then
+        if [ -z "$_sf_free" ] || [ "$_sf_free" -lt "$SWAPFILE_MIN_FREE_MB" ] 2>/dev/null || [ "$_sf_free" -lt "$_sf_n" ] 2>/dev/null; then
             t "swapfile: not enough space on $SYS (${_sf_free:-?} MB free, need >512 MB)"
             return 0
         fi
