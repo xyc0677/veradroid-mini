@@ -277,10 +277,20 @@ fi
 _pre_ram_kb=$(awk '/^MemTotal:/{print $2; exit}' /proc/meminfo 2>/dev/null || echo 0)
 _pre_free_mb=$(df -Pm /mnt/base-us 2>/dev/null | awk 'NR==2{print $4; exit}' || echo 0)
 echo "[install] MemTotal=${_pre_ram_kb}kB /mnt/base-us free=${_pre_free_mb}MB"
-# 门槛要和第 5 步建镜像时的检查一致（镜像 1280 MB + 350 = 1630 MB），没有本地离线包时再加上要下载的安装包（约 160 MB）。
-# 以前这里只要 1500 MB：剩 1500–1800 MB 的用户先下完 150 多 MB 的包，到第 5 步才报“需要 1630 MB”，下好的包还占着空间
-# （2026-12-08 模拟器实测 pw3 / pw5）。
-_pre_need_mb=1630
+# 门槛按「这次实际要建的镜像 + 暂存」算，不再写死 1630 MB：2 GB 机型（如 PW2，用户分区只有 1.35 GB）
+# 物理上腾不出 1630 MB，写死会把它们全挡在门外（GitHub #65）。有本地离线包时暂存按 160 MB 算，需联网下载再加 170 MB。
+_pre_img_mb=${MINI_IMG_MB:-auto}
+if [ "$_pre_img_mb" = auto ]; then
+    if   [ "${_pre_free_mb:-0}" -ge 3600 ] 2>/dev/null; then _pre_img_mb=1792
+    elif [ "${_pre_free_mb:-0}" -ge 2300 ] 2>/dev/null; then _pre_img_mb=1536
+    else
+        _pre_img_mb=$(( ${_pre_free_mb:-0} - 260 ))
+        [ "$_pre_img_mb" -gt 1792 ] && _pre_img_mb=1792
+        [ "$_pre_img_mb" -lt 560 ]  && _pre_img_mb=560
+    fi
+fi
+case "$_pre_img_mb" in ''|*[!0-9]*) _pre_img_mb=560 ;; esac
+_pre_need_mb=$((_pre_img_mb + 160))
 _pre_local=0
 for _pb in "$SCRIPT_DIR"/veradroid-mini-*.tar.gz /mnt/us/documents/veradroid-mini-*.tar.gz /mnt/us/veradroid-mini-*.tar.gz "$VD/tmp"/veradroid-mini-*.tar.gz; do
     [ -s "$_pb" ] && { _pre_local=1; break; }
@@ -721,12 +731,13 @@ UPDATE_MODE=0
 _free_kb=$(df -k /mnt/base-us | awk 'NR==2{print $4}')
 _free_mb=$(( ${_free_kb:-0} / 1024 ))
 if [ "$MINI_IMG_MB" = "auto" ]; then
-    if [ "$_free_mb" -ge 3600 ]; then
-        MINI_IMG_MB=1792
-    elif [ "$_free_mb" -ge 2300 ]; then
-        MINI_IMG_MB=1536
+    if   [ "$_free_mb" -ge 3600 ]; then MINI_IMG_MB=1792
+    elif [ "$_free_mb" -ge 2300 ]; then MINI_IMG_MB=1536
     else
-        MINI_IMG_MB=1280
+        # 2 GB 机型（PW2 等）：按可用空间向下取，留 260 MB 给镜像外的暂存/入口文件（GitHub #65）
+        MINI_IMG_MB=$((_free_mb - 260))
+        [ "$MINI_IMG_MB" -gt 1792 ] && MINI_IMG_MB=1792
+        [ "$MINI_IMG_MB" -lt 560 ]  && MINI_IMG_MB=560
     fi
 fi
 if [ -f "$SYSTEM_IMG" ]; then
@@ -755,8 +766,9 @@ if [ -f "$SYSTEM_IMG" ]; then
         fi
     fi
 else
-    _need_mb=$((MINI_IMG_MB + 350))
-    [ "$_need_mb" -lt 1450 ] && _need_mb=1450
+    # 暂存目录只需容纳宿主组件（约 16 MB）与解包过程；120 MB 足够，
+    # 原来的 1450 MB 硬下限会把 2 GB 机型直接挡死（GitHub #65）
+    _need_mb=$((MINI_IMG_MB + 120))
     _need_kb=$((_need_mb * 1024))
     if [ "${_free_kb:-0}" -lt "$_need_kb" ]; then
         die "Kindle 存储空间不足（需要 ${_need_mb} MB，剩余 $(( ${_free_kb:-0} / 1024 )) MB）" \
