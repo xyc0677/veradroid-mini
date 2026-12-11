@@ -40,6 +40,19 @@ sqsh_find_loop() {
     return 1
 }
 
+# 给 system.sqsh 的 loop 设备调 read-ahead。
+# 内核给 loop 的默认值（32 KB、rotational=1）是按“机械盘”假设定的；squashfs 的读是准顺序的，
+# 而 Android 每次冷取一页要从里面解压几十个块。PW2（254 MB RAM）实测同一本书翻 10 页：
+#   每页主缺页 249 → 101（-59%），10 页 CPU 5.06 s → 3.66 s（-28%），单页最长缺页 943 → 265。
+# 可用 SQSH_READAHEAD_KB 覆盖（设 0 表示不调）。
+sqsh_loop_tune() {
+    _slt_n=${1##*/}
+    [ -n "$_slt_n" ] && [ -w "/sys/block/$_slt_n/queue/read_ahead_kb" ] || return 0
+    [ "${SQSH_READAHEAD_KB:-256}" = 0 ] && return 0
+    echo "${SQSH_READAHEAD_KB:-256}" > "/sys/block/$_slt_n/queue/read_ahead_kb" 2>/dev/null || true
+    echo 0 > "/sys/block/$_slt_n/queue/rotational" 2>/dev/null || true
+}
+
 # Mount SquashFS $1 onto $2 read-only, reusing existing loop device or falling back to manual /dev/loop/N + losetup
 # (Kindle 3.0.35/4.1.15 BusyBox `mount -o loop` often fails when loop nodes live at /dev/loop/N).
 sqsh_loop_mount() {
@@ -48,6 +61,7 @@ sqsh_loop_mount() {
     [ -r "$W/sqsh.loop" ] && read -r _slm_dev < "$W/sqsh.loop" 2>/dev/null || true
     if [ -n "$_slm_dev" ] && [ -b "$_slm_dev" ]; then
         if mount -t squashfs -o ro "$_slm_dev" "$_slm_dst" 2>/dev/null; then
+            sqsh_loop_tune "$_slm_dev"
             return 0
         fi
     fi
@@ -55,6 +69,7 @@ sqsh_loop_mount() {
     if [ -n "$_slm_dev" ] && [ -b "$_slm_dev" ]; then
         if mount -t squashfs -o ro "$_slm_dev" "$_slm_dst" 2>/dev/null; then
             printf '%s\n' "$_slm_dev" > "$W/sqsh.loop" 2>/dev/null || true
+            sqsh_loop_tune "$_slm_dev"
             return 0
         fi
     fi
@@ -65,6 +80,7 @@ sqsh_loop_mount() {
     if type vdloop_on >/dev/null 2>&1 && vdloop_on && _slm_dev=$(vdloop_attach "$_slm_img"); then
         if mount -t squashfs -o ro "$_slm_dev" "$_slm_dst" 2>/dev/null; then
             printf '%s\n' "$_slm_dev" > "$W/sqsh.loop" 2>/dev/null || true
+            sqsh_loop_tune "$_slm_dev"
             t "[sqsh] through vdloop mode $(cat /sys/block/${_slm_dev##*/}/loop/vd_mode 2>/dev/null) (${_slm_dev##*/})"
             return 0
         fi
@@ -73,6 +89,7 @@ sqsh_loop_mount() {
     if mount -t squashfs -o ro,loop "$_slm_img" "$_slm_dst" 2>/dev/null; then
         _slm_dev=$(sqsh_find_loop "$_slm_img" 2>/dev/null || true)
         [ -n "$_slm_dev" ] && printf '%s\n' "$_slm_dev" > "$W/sqsh.loop" 2>/dev/null || true
+        [ -n "$_slm_dev" ] && sqsh_loop_tune "$_slm_dev"
         return 0
     fi
     for _slm_dev in /dev/loop/[0-9]* /dev/loop[0-9]*; do
@@ -81,6 +98,7 @@ sqsh_loop_mount() {
         losetup "$_slm_dev" "$_slm_img" 2>/dev/null || continue
         if mount -t squashfs -o ro "$_slm_dev" "$_slm_dst" 2>/dev/null; then
             printf '%s\n' "$_slm_dev" > "$W/sqsh.loop" 2>/dev/null || true
+            sqsh_loop_tune "$_slm_dev"
             return 0
         fi
         losetup -d "$_slm_dev" 2>/dev/null || true
