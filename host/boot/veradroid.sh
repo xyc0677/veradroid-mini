@@ -392,12 +392,19 @@ rm -f $SYS/settings.app $W/appprof.pkg      # 上次运行时某个应用的显�
 storage_mount || { vd_notice "VeraDroid：系统盘还被上次运行占用，没能启动。请长按电源键重启 Kindle 后再试" "VeraDroid: the system image is still in use by the last run. Restart the Kindle (hold power), then try again"; exit 1; }
 type sqsh_mount >/dev/null 2>&1 && sqsh_mount
 settings_load
-# 256MB RAM / 2GB storage pre-check (KPW2 feedback #47): fail cleanly with a readable notice instead of freezing on icon screen
+# 256MB RAM / 2GB storage pre-check (KPW2 feedback #47): fail cleanly with a readable notice instead of freezing on icon screen.
+# 交换文件建在系统盘 $SYS 里（lib/memory.sh 的 swapfile_on：$SYS/vdswap.img），所以这里必须量 $SYS 的剩余空间。
+# 早先量的是 /mnt/base-us：系统镜像本身就把用户分区占掉了，2GB 机型（PW2：用户分区 1.35GB）上这条判断永远成立，
+# 于是「存储其实够、只是分区小」的机器被直接挡在门外（GitHub #65）。SWAPFILE_MB=0 时不建交换文件，也就不该拦。
 _pre_mt=$(awk '/^MemTotal:/{print $2; exit}' /proc/meminfo 2>/dev/null)
-_pre_df=$(df -Pm /mnt/base-us 2>/dev/null | awk 'NR==2{print $4; exit}')
-if [ "${_pre_mt:-0}" -gt 0 ] && [ "${_pre_mt:-0}" -lt 350000 ] 2>/dev/null && [ ! -f "$SYS/vdswap.img" ] && [ "${_pre_df:-999}" -lt 280 ] 2>/dev/null; then
-    t "low storage on 256MB device (${_pre_df}MB free, need >=280MB for 256MB swapfile): aborting cleanly"
-    vd_notice "VeraDroid Mini：256MB 机型需要至少 280 MB 剩余空间创建交换文件（当前仅剩 ${_pre_df} MB），请清理空间后重试" "VeraDroid Mini: 256MB Kindle needs >=280MB free for swapfile (only ${_pre_df}MB left)"
+_pre_sf_mb=$(swapfile_mb 2>/dev/null)
+_pre_need_mb=$(( ${_pre_sf_mb:-0} + 24 ))     # 交换文件 + 约 10% 余量（256 → 280，128 → 152）
+_pre_df=$(df -Pm "$SYS" 2>/dev/null | awk 'NR==2{print $4; exit}')
+if [ "${_pre_mt:-0}" -gt 0 ] && [ "${_pre_mt:-0}" -lt 350000 ] 2>/dev/null &&
+   [ "${_pre_sf_mb:-0}" -gt 0 ] 2>/dev/null &&
+   [ ! -f "$SYS/vdswap.img" ] && [ "${_pre_df:-999}" -lt "$_pre_need_mb" ] 2>/dev/null; then
+    t "low storage on 256MB device ($SYS ${_pre_df}MB free, need >=${_pre_need_mb}MB for ${_pre_sf_mb}MB swapfile): aborting cleanly"
+    vd_notice "VeraDroid Mini：256MB 机型需要至少 ${_pre_need_mb} MB 系统盘剩余空间创建交换文件（系统盘仅剩 ${_pre_df} MB），请清理空间后重试" "VeraDroid Mini: 256MB Kindle needs >=${_pre_need_mb}MB free on the system image for the ${_pre_sf_mb}MB swapfile (only ${_pre_df}MB left)"
     exit 1
 fi
 # Mini v0.3.0 Parallel Page-Cache Prefetcher: only run on >=650MB RAM devices (PW6/Colorsoft/Scribe);
