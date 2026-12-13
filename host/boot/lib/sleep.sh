@@ -614,12 +614,8 @@ sleep_poll_saver() {
         case "$sp_raw" in
         active|Active)
             sp_stuck_t0=; sp_to_n=0; sp_unk_n=0; rm -f $W/sleep.powerd_stuck
-            if type bat_charging >/dev/null 2>&1 && bat_charging && [ "$(sleep_charging_state)" = saver ]; then
-                :
-            else
-                sleep_apply active
-                return 0
-            fi ;;
+            sleep_apply active
+            return 0 ;;
         charging|Charging)
             sp_stuck_t0=; sp_to_n=0; sp_unk_n=0; rm -f $W/sleep.powerd_stuck
             if [ "$(sleep_charging_state)" = active ]; then
