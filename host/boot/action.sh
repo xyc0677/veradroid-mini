@@ -11,6 +11,7 @@
 #   screenshot  截图（存到 Android 的 Screenshots）      wifi  Wi-Fi 开关            refresh = clear，return = kindle（别名）
 #   app.<包名>  打开指定应用（例如 app.com.tencent.weread.eink）
 #   appopt  前台应用的显示设置（桌面的“应用优化”页；前台是桌面时打开下拉面板）。文石底边左段上划的“墨水屏设置”
+#   user.<名字>  用户放在 $VD/actions.d/<名字>.sh 的自定义动作（docs/user-actions.md）
 VD=${VD:-/mnt/base-us/veradroid-mini}
 W=/dev/shm/veradroid-mini
 X=$W/kfb
@@ -23,6 +24,7 @@ if [ "$1" != poke ]; then
 fi
 [ -f "$VD/boot/mini-config.conf" ] && . "$VD/boot/mini-config.conf"
 [ -f "$SYS/settings.conf" ] && . "$SYS/settings.conf"
+[ -f "$VD/boot/lib/user-actions.sh" ] && . "$VD/boot/lib/user-actions.sh"
 # 给宿主的命令（FIFO，宿主没在听也不会卡住这个脚本）
 send() { _p=$(cat $W/cmd.pid 2>/dev/null); [ -n "$_p" ] && kill -0 "$_p" 2>/dev/null || return 0; _k=$(cat $W/cmd.tok 2>/dev/null); ( [ -n "$_k" ] && printf '\n%s %s\n' "$_k" "$1" || echo "$1" ) > $X/ctl/cmd & }   # 没人监听就不发，否则每个手势留下一个永远阻塞的进程。stop / restart 要带宿主的密钥（cmd.sh 的门，审计 r108 #3）；开头的换行把应用留在 FIFO 里的半行截断
 # ---- 手势提示（docs/gesture-hint.md）：宿主自己让显示桥画一个“方块”小牌子（图标 + 粗体中文 + 英文小字），Android 卡住也看得到 ----
@@ -107,6 +109,7 @@ run_action() {
             case "$v" in 0) v=1 ;; 1) v=0 ;; *) v=$(lipc-get-prop com.lab126.cmd wirelessEnable 2>/dev/null) ;; esac
             [ "$(lipc-get-prop com.lab126.cmd wirelessEnable 2>/dev/null)" = 0 ] && v=0
             if [ "$v" = 1 ]; then hint wifi "WI-FI|Wi-Fi 关"; send "wifi 0"; else hint wifi "WI-FI|Wi-Fi 开"; send "wifi 1"; fi ;;
+        user.*) user_action_run "$1" ;;
         app.*)
             # 打开指定应用：和 veradroid.sh 打开应用同一个通道（桌面的 HostService 监听 ctl/app）。包名只许普通字符
             pkg=${1#app.}

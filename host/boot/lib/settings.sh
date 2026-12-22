@@ -99,7 +99,7 @@ settings_defaults() {
     UPDATE_CHANNEL=stable  # 更新通道：stable 正式版（默认）| beta 测试版（只能经管理请求 updatechannel 改）
     DNS_MODE=auto          # DNS：auto（Wi-Fi 自动）| aliyun | tencent | google
     G_WINDOW=0             # 双指判定窗口（毫秒）：0 = 全关双指手势时直通 0ms，开启任意双指手势时由 input.sh 自动用 30ms 识别双指
-    G_TWO_TAP_ACT=clear    # 双指轻点做什么（动作名同四角长按，见 action.sh / docs/host-settings.md）
+    G_TWO_TAP_ACT=clear    # 双指轻点做什么（动作名同四角长按，见 action.sh / docs/user-actions.md；自定义动作用 user.<名字>）
     G_TWO_LONG_ACT=invert  # 双指长按 2 秒做什么
     SAVER_EXIT_H=0         # 锁屏（屏保）超过这么多小时，醒来时直接退出 Android 回到 Kindle（不解冻）；0 = 不退出（freeze.sh saver_exit_check）
     CLOCK_OVERLAY=0        # 阅读时右上角显示时间和电量（MiniStub 的 StatusOverlayService，一分钟更新一次；#131）
