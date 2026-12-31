@@ -206,7 +206,8 @@ mini_detect_model() {
             fi ;;
         4.1.*)
             case "$_dt" in
-                *imx7d-zelda*) [ -e /proc/self/ns/pid ] && _md=ko3 || _md=oa2 ;;
+                *imx7d-zelda*) case "$(cut -c4-6 /proc/usid 2>/dev/null)" in 11L|0WL|0WM|0WN|0WP|0WQ) _zs=ko3 ;; 0LM|0LN|0LP|0LQ|0P1|0P2|0P6|0P7|0P8|0S1|0S2|0S3|0S4|0S7|0SA) _zs=oa2 ;;
+                *) if [ -e /sys/class/backlight/lm3697-bl0 ]; then _zs=ko3; elif [ -e /sys/class/backlight/max77796-bl ]; then _zs=oa2; elif [ -e /proc/self/ns/pid ]; then _zs=ko3; else _zs=oa2; fi ;; esac; _md=$_zs ;;
                 *imx6sll*)
                     _ss=$(awk -F'[:x p]' '/^U:/ { w=$2; h=$3; if (w+0 > 0) { print (w < h ? w : h); exit } }' /sys/class/graphics/fb0/modes 2>/dev/null || true)
                     [ "$_ss" = 600 ] && _md=kt4 || _md=pw4 ;;
@@ -295,7 +296,7 @@ printf '%s\n' "$MODEL" > "$VD/state/model" 2>/dev/null || true
 # 可空间检查在删之前——这份半成品自己就占掉一个镜像的空间，之后每次都报“存储不足”（2026-12-09 巡检：kpw3 剩 700 多 MB、前天还能装、
 # 昨天起就提示存储不够）。这时已经拿着安装锁，不会有别的安装器在写它：先删掉再量。
 if [ -f "$SYSTEM_IMG.tmp" ] && [ ! -L "$SYSTEM_IMG.tmp" ]; then
-    _pre_tmp_mb=$(( $(wc -c < "$SYSTEM_IMG.tmp" 2>/dev/null || echo 0) / 1048576 ))
+    _pre_tmp_mb=$(( $(stat -c %s "$SYSTEM_IMG.tmp" 2>/dev/null || echo 0) / 1048576 ))
     rm -f "$SYSTEM_IMG.tmp" 2>/dev/null || true
     echo "[install] removed a half-built system image from an interrupted install (${_pre_tmp_mb} MB)"
 fi
@@ -319,8 +320,8 @@ if [ ! -f "$SYSTEM_IMG" ] && [ "${_pre_free_mb:-0}" -gt 0 ] 2>/dev/null && [ "${
     die "可用存储不足（剩余 ${_pre_free_mb} MB，首次安装需至少 ${_pre_need_mb} MB；请先删掉一些书籍或旧安装包后重试）" "Low storage (${_pre_free_mb}MB free, need >=${_pre_need_mb}MB for fresh install)"
 fi
 if [ "${_pre_ram_kb:-0}" -gt 0 ] 2>/dev/null && [ "${_pre_ram_kb:-0}" -lt 350000 ] 2>/dev/null; then
-    echo "[install] 256MB RAM device detected (${_pre_ram_kb}kB): enabling 256MB swapfile + low-RAM guardrails"
-    say "检测到 256MB 内存机型（如 KPW2）：将自动启用 256MB 交换空间与低内存保护，首次启动约需 3–5 分钟..." "256MB RAM detected: enabling 256MB swapfile + low-RAM guardrails..."
+    echo "[install] 256MB RAM device detected (${_pre_ram_kb}kB): enabling zram + low-RAM guardrails"
+    say "检测到 256MB 内存机型（如 KPW2）：将自动启用内存压缩与低内存保护，首次启动约需 3–5 分钟..." "256MB RAM detected: enabling zram + low-RAM guardrails..."
     sleep 4
 fi
 say "正在准备安装 VeraDroid Mini ($FAM)..." "Preparing VeraDroid Mini ($FAM)..."
@@ -493,15 +494,26 @@ mini_curl_dl() {
                     _stry=0; _stls=""; _sh1="--http1.1"; _sok=0
                     while [ "$_stry" -lt "$_max_att" ]; do
                         _stry=$((_stry + 1))
-                        _have=0; [ -f "$_sf" ] && _have=$(wc -c < "$_sf" 2>/dev/null || echo 0)
+                        _have=0; [ -f "$_sf" ] && _have=$(wc -c < "$_sf" 2>/dev/null | tr -d ' ' || echo 0)
                         _need=$(( _s1 - _s0 + 1 ))
                         [ "$_have" -ge "$_need" ] && { _sok=1; break; }
                         _rs=$(( _s0 + _have ))
-                        if curl -4 $_sh1 -fSL $_stls -r "${_rs}-${_s1}" --speed-time "$_spd_t" --speed-limit $(( _spd_lim / _segs + 512 )) --connect-timeout 15 --max-time "$_max_t" "$_mu" >> "$_sf" 2>/dev/null; then
-                            _have=$(wc -c < "$_sf" 2>/dev/null || echo 0)
+                        _sp="${_sf}.part"
+                        rm -f "$_sp" 2>/dev/null || true
+                        _src=0
+                        _shc=$(curl -4 $_sh1 -fSL $_stls -w '%{http_code}' -r "${_rs}-${_s1}" --speed-time "$_spd_t" --speed-limit $(( _spd_lim / _segs + 512 )) --connect-timeout 15 --max-time "$_max_t" -o "$_sp" "$_mu" 2>/dev/null) || _src=$?
+                        _sps=0; [ -f "$_sp" ] && _sps=$(wc -c < "$_sp" 2>/dev/null | tr -d ' ' || echo 0)
+                        if [ "$_shc" = 206 ] && [ "$_sps" -gt 0 ] 2>/dev/null && [ $(( _have + _sps )) -le "$_need" ]; then
+                            if [ "$_have" = 0 ]; then
+                                mv -f "$_sp" "$_sf" 2>/dev/null || _src=23
+                            else
+                                cat "$_sp" >> "$_sf" 2>/dev/null && rm -f "$_sp" 2>/dev/null || _src=23
+                            fi
+                            _have=$(wc -c < "$_sf" 2>/dev/null | tr -d ' ' || echo 0)
                             [ "$_have" -ge "$_need" ] && { _sok=1; break; }
                         else
-                            _src=$?
+                            rm -f "$_sp" 2>/dev/null || true
+                            [ "$_shc" = 200 ] && break
                             case "$_src" in
                                 2) [ -n "$_sh1" ] && { _sh1=""; continue; } ;;
                                 35|51|58|60|77) [ -z "$_stls" ] && { _stls="-k"; continue; } ;;
@@ -542,7 +554,7 @@ mini_curl_dl() {
                     _si=$((_si + 1))
                 done
                 rmdir "$_sdir" 2>/dev/null || rm -rf "$_sdir" 2>/dev/null || true
-                _fsz=$(wc -c < "$_dst" 2>/dev/null || echo 0)
+                _fsz=$(wc -c < "$_dst" 2>/dev/null | tr -d ' ' || echo 0)
                 if [ "$_fsz" = "$_cl" ]; then
                     return 0
                 fi
@@ -618,6 +630,9 @@ if [ -f "$BUNDLE.sha256" ] && command -v sha256sum >/dev/null 2>&1; then
         die "安装包校验失败 (SHA256 不匹配)" "Bundle SHA256 mismatch"
     fi
 fi
+# 包里的文件名只列一次：每列一遍都要把 160 MB 的包整个解压一遍（老机型一遍十几秒），以前前后要列四五遍
+_blist=
+mini_blist() { [ -n "$_blist" ] || _blist=$(tar -tzf "$BUNDLE" 2>/dev/null || true); printf '%s\n' "$_blist"; }
 if ! gzip -t "$BUNDLE" >/dev/null 2>&1; then
     [ "$DOWNLOADED" = 1 ] && rm -f "$BUNDLE"
     die "安装包损坏 (gzip 校验失败)，请重新下载完整离线包或再点一次安装" "Corrupt bundle (gzip check failed)"
@@ -633,7 +648,7 @@ case "$KREL" in
             _kv=$(uname -v)
             _pv=$(cat /etc/prettyversion.txt 2>/dev/null | tr '\r\n' ' ' | sed 's/  */ /g; s/^ //; s/ $//' || true)
             echo "[install] checking $KREL kmod compatibility: uname-r=$KREL uname-v=$_kv pretty=${_pv:-unknown}"
-            _kmod_list=$(tar -tzf "$BUNDLE" 2>/dev/null || true)
+            mini_blist > /dev/null; _kmod_list=$_blist
             _kmod_ok=0
             # Flat layout (3.0.35 / generic): kmod/<KREL>/binder.ko
             if printf '%s\n' "$_kmod_list" | grep -q "kmod/${KREL}/binder\.ko\$"; then
@@ -733,6 +748,208 @@ mini_umount_sys() {
     done
 }
 
+# BEGIN vd_sys_reclaim（bootstrap.sh / bootstrap-legacy.sh / Mini 的 bootstrap-mini.sh 三份一样，tests/install-holder-test.sh 比对）
+# #447（KT6 2.10.151 -> 2.10.152 在线更新卡在“解压安装包”，代码 32）：旧版（2.10.149-2.10.151 / 2.0.153-2.0.155 / 0.9.157-0.9.159、
+# Mini 0.4.89-0.4.90）退出或停 Android 时系统盘卸不干净（#437：命令监听占着系统盘上的 veradroid.log，盘只能延迟卸载，loop 一直摘不掉）。
+# 以前安装器只会重试摘 loop，必然失败，只能让用户重启 Kindle。安装器是独立运行的，不能用旧版的 common.sh，这里自己做：
+#  1. 找出还占着系统盘的进程：打开着盘上的文件、当前目录 / 根目录 / 程序在盘上、映射了盘上的文件、挂载命名空间里还挂着它；
+#  2. 是 VeraDroid 的（命令行带 veradroid、程序 / 根目录在盘上、在 Android 容器的挂载命名空间里）就结束掉（先 TERM，1 秒后 KILL），
+#     Kindle 自己的只记进日志不动；安装器自己和它派出的子进程不算；
+#  3. 关掉盘上的交换文件（盘已延迟卸载时把同一个 loop 再挂一次、从那里关）；
+#  4. 卸掉残留挂载（不行就延迟卸载）、摘 loop（盘上的 system.sqsh 这类先摘，镜像最后）。
+# 之后由调用方再看一次镜像还在不在 loop 上。占用者和处理结果都写进安装日志。
+# 用法：vd_sys_reclaim <镜像文件名> <系统盘挂载点> <写日志的命令> [scan]（scan：只把占用者写进日志，什么都不动）
+# 要在 Kindle 自带的老 BusyBox 1.28 上能跑（门禁用 oldbb_check.sh 查；它的 awk 把 x = x (…) 当函数调用、运行时才报错，拼接要写成 x = x "" (…)）；不用 pgrep / pkill / fuser / lsof（老固件没有）。
+vr_loops() { # 镜像文件名 挂载点 -> 每行 “loopN 主:次”：抓着镜像的 loop，和文件在这块盘上的 loop（system.sqsh 等）
+    for vr_b in /sys/block/loop*/loop/backing_file; do
+        [ -r "$vr_b" ] || continue
+        vr_f=$(cat "$vr_b" 2>/dev/null) || vr_f=
+        case "$vr_f" in
+            */"$1"|*/"$1"" (deleted)"|"$2"/*) ;;
+            # 系统盘延迟卸载以后，盘上文件的路径不再从 / 算起（只剩盘里的相对路径），按这个路径找不到；Kindle 自己的 sqsh 都找得到
+            /*.sqsh|/*.img) [ -e "$vr_f" ] && continue ;;
+            *) continue ;;
+        esac
+        vr_d=${vr_b%/loop/backing_file}
+        echo "${vr_d##*/} $(cat "$vr_d/dev" 2>/dev/null)"
+    done
+    return 0
+}
+vr_mine() { # pid：是安装器自己或它派出的子进程
+    vr_q=$1; vr_n=0
+    while [ -n "$vr_q" ] && [ "$vr_q" != 0 ] && [ "$vr_q" != 1 ] && [ $vr_n -lt 64 ]; do
+        [ "$vr_q" = "$$" ] && return 0
+        vr_q=$(sed -n 's/^PPid:[[:space:]]*//p' /proc/$vr_q/status 2>/dev/null) || vr_q=
+        vr_n=$((vr_n + 1))
+    done
+    return 1
+}
+vr_anc() { # pid：是安装器的祖先（桌面里点的更新：命令监听就是安装器的祖先，也是 #437 的占用者）
+    vr_q=$(sed -n 's/^PPid:[[:space:]]*//p' /proc/$$/status 2>/dev/null) || vr_q=; vr_n=0
+    while [ -n "$vr_q" ] && [ "$vr_q" != 0 ] && [ $vr_n -lt 64 ]; do
+        [ "$vr_q" = "$1" ] && return 0
+        vr_q=$(sed -n 's/^PPid:[[:space:]]*//p' /proc/$vr_q/status 2>/dev/null) || vr_q=
+        vr_n=$((vr_n + 1))
+    done
+    return 1
+}
+vr_holders() { # 设好 VR_DEVS（“主:次” 列表）后：每行 “pid 怎么占着的”
+    vr_dec=; vr_hex=
+    for vr_m in $VR_DEVS; do
+        vr_ma=${vr_m%%:*}; vr_mi=${vr_m##*:}
+        case "$vr_ma$vr_mi" in ''|*[!0-9]*) continue ;; esac
+        vr_dec="$vr_dec $((vr_ma * 256 + vr_mi))"
+        vr_hex="$vr_hex $(printf '%02x:%02x' "$vr_ma" "$vr_mi")"
+    done
+    [ -n "$vr_dec" ] || return 0
+    # 别的挂载命名空间里还挂着这块盘（Android 容器那边的进程；3.0 内核没有 /proc/<pid>/ns/mnt，直接看各进程的 mountinfo）：
+    # 只在安装器自己这边已经没挂着它的时候才这样认（挂着的话人人的 mountinfo 里都有）
+    vr_mymi=$(awk -v s=" $VR_DEVS " 'index(s, " " $3 " ") { print "y"; exit }' /proc/$$/mountinfo 2>/dev/null) || vr_mymi=
+    for vr_p in /proc/[0-9]*; do
+        vr_p=${vr_p#/proc/}
+        [ "$vr_p" = "$$" ] && continue
+        vr_why=$(stat -L -c '%d %n' /proc/$vr_p/cwd /proc/$vr_p/root /proc/$vr_p/exe /proc/$vr_p/fd/* 2>/dev/null |
+            awk -v s=" $vr_dec " 'index(s, " " $1 " ") { n = $2; sub(/^\/proc\/[0-9]+\//, "", n); w = w "" (w == "" ? "" : ",") n } END { print w }') || vr_why=
+        if [ -z "$vr_why" ]; then
+            vr_why=$(awk -v s=" $vr_hex " 'index(s, " " $4 " ") && $5 != 0 { print "maps"; exit }' /proc/$vr_p/maps 2>/dev/null) || vr_why=
+        fi
+        if [ -z "$vr_why" ] && [ -z "$vr_mymi" ]; then
+            vr_why=$(awk -v s=" $VR_DEVS " 'index(s, " " $3 " ") { print "mountns"; exit }' /proc/$vr_p/mountinfo 2>/dev/null) || vr_why=
+        fi
+        [ -n "$vr_why" ] || continue
+        vr_mine "$vr_p" && vr_why="$vr_why,self"
+        echo "$vr_p $vr_why"
+    done
+    return 0
+}
+vr_isvd() { # pid 怎么占着的 -> 0 = VeraDroid 的进程
+    case "$(tr '\000' ' ' 2>/dev/null < /proc/$1/cmdline)" in *veradroid*|*VeraDroid*) return 0 ;; esac
+    case ",$2," in *,root,*|*,exe,*|*,mountns,*) return 0 ;; esac
+    vr_n1=$(readlink /proc/1/ns/mnt 2>/dev/null) || vr_n1=
+    vr_np=$(readlink /proc/$1/ns/mnt 2>/dev/null) || vr_np=
+    [ -n "$vr_n1" ] && [ -n "$vr_np" ] && [ "$vr_n1" != "$vr_np" ] && return 0
+    return 1
+}
+vr_desc() { # pid -> “名字: 命令行”（日志用，截短）
+    vr_c=$(cat /proc/$1/comm 2>/dev/null) || vr_c=?
+    vr_a=$(tr '\000' ' ' 2>/dev/null < /proc/$1/cmdline | cut -c1-100) || vr_a=
+    echo "$vr_c: $vr_a"
+}
+vd_sys_reclaim() { # 镜像文件名 挂载点 写日志的命令 [scan]
+    vr_img=$1; vr_sys=$2; vr_lg=$3; vr_scan=${4:-}
+    vr_l=$(vr_loops "$vr_img" "$vr_sys")
+    VR_DEVS=$(printf '%s\n' "$vr_l" | awk 'NF == 2 { printf "%s ", $2 }')
+    $vr_lg "sys reclaim${vr_scan:+ (scan)}: loops still holding the system disk: $(printf '%s\n' "$vr_l" | awk 'NF { printf "%s ", $1 }')"
+    vr_h=$(vr_holders)
+    vr_kill=
+    if [ -z "$vr_h" ]; then
+        $vr_lg "sys reclaim: no process holds it (a lazily unmounted tree or a swap file may still be releasing)"
+    fi
+    vr_old_ifs=$IFS
+    IFS='
+'
+    for vr_e in $vr_h; do
+        IFS=$vr_old_ifs
+        vr_p=${vr_e%% *}; vr_w=${vr_e#* }
+        vr_t="kindle process, not touched"
+        vr_ds=$(vr_desc "$vr_p")
+        if [ "${vr_w%,self}" != "$vr_w" ]; then
+            vr_t="the installer itself, not touched"
+        elif vr_isvd "$vr_p" "$vr_w"; then
+            vr_t="veradroid process"
+            if [ -z "$vr_scan" ]; then
+                vr_t="veradroid process, stopped"
+                vr_anc "$vr_p" && vr_t="veradroid process (installer's ancestor), stopped"
+                kill -CONT "$vr_p" 2>/dev/null || true
+                kill -TERM "$vr_p" 2>/dev/null || true
+                vr_kill="$vr_kill $vr_p"
+            fi
+        fi
+        $vr_lg "sys reclaim: pid $vr_p ($vr_ds) holds it via $vr_w: $vr_t"
+    done
+    IFS=$vr_old_ifs
+    if [ -n "$vr_scan" ]; then
+        vr_sw=$(awk 'NR > 1 && $2 == "file" { printf "%s ", $1 }' /proc/swaps 2>/dev/null) || vr_sw=
+        [ -z "$vr_sw" ] || $vr_lg "sys reclaim: swap files on: $vr_sw"
+        return 0
+    fi
+    if [ -n "$vr_kill" ]; then
+        sleep 1
+        for vr_p in $vr_kill; do
+            [ -d /proc/$vr_p ] || continue
+            kill -KILL "$vr_p" 2>/dev/null || true
+            $vr_lg "sys reclaim: pid $vr_p did not exit on TERM, killed"
+        done
+        sleep 1
+    fi
+    # 盘上的交换文件（不在任何进程里，只在内核里抓着盘）：路径还在就直接 swapoff；盘已经延迟卸载了，/proc/swaps 里只剩盘内的
+    # 相对路径（按它找不到文件，模拟器 kv-5136 0.9.159 实测 “/vdswap.img”）：把同一个 loop 再挂一次（内核给的是同一个文件系统），从那里 swapoff
+    vr_sw=$(awk 'NR > 1 && $2 == "file" { print $1 }' /proc/swaps 2>/dev/null) || vr_sw=
+    vr_gone=
+    for vr_s in $vr_sw; do
+        case "$vr_s" in
+            "$vr_sys"/*) if swapoff "$vr_s" 2>/dev/null; then $vr_lg "sys reclaim: swap file $vr_s off"; else $vr_lg "sys reclaim: swapoff $vr_s failed"; fi ;;
+            /*) [ -e "$vr_s" ] || vr_gone="$vr_gone $vr_s" ;;
+        esac
+    done
+    if [ -n "$vr_gone" ]; then
+        vr_tm=/tmp/vd-reclaim-swap.$$
+        for vr_x in $(printf '%s\n' "$vr_l" | awk 'NF { print $1 }'); do
+            [ -n "$vr_gone" ] || break
+            vr_dv=/dev/$vr_x; [ -b "$vr_dv" ] || vr_dv=/dev/loop/${vr_x#loop}
+            mkdir -p "$vr_tm" 2>/dev/null || break
+            mount "$vr_dv" "$vr_tm" 2>/dev/null || { rmdir "$vr_tm" 2>/dev/null; continue; }
+            vr_left=
+            for vr_s in $vr_gone; do
+                if [ -e "$vr_tm$vr_s" ] && swapoff "$vr_tm$vr_s" 2>/dev/null; then $vr_lg "sys reclaim: swap file $vr_s (on the detached system disk) off"
+                else vr_left="$vr_left $vr_s"; fi
+            done
+            vr_gone=$vr_left
+            umount "$vr_tm" 2>/dev/null || umount -l "$vr_tm" 2>/dev/null || true
+            rmdir "$vr_tm" 2>/dev/null || true
+        done
+        [ -z "$vr_gone" ] || $vr_lg "sys reclaim: swap files still on:$vr_gone"
+    fi
+    # 残留挂载：系统盘挂载点和它下面的（最深的先），以及挂着这些 loop 的任何地方
+    vr_mt=$(awk -v d="$vr_sys" -v s=" $(printf '%s\n' "$vr_l" | awk 'NF { printf "%s ", $1 }')" '
+        { m = $2; dv = $1; sub(/^\/dev\/(block\/)?/, "", dv); sub(/^loop\//, "loop", dv)
+          if (m == d || index(m, d "/") == 1 || index(s, " " dv " ")) print length(m), m }' /proc/mounts 2>/dev/null | sort -rn | awk '{ print $2 }') || vr_mt=
+    for vr_m in $vr_mt; do
+        if umount "$vr_m" 2>/dev/null; then $vr_lg "sys reclaim: unmounted $vr_m"
+        elif umount -l "$vr_m" 2>/dev/null; then $vr_lg "sys reclaim: lazily unmounted $vr_m"
+        else $vr_lg "sys reclaim: could not unmount $vr_m"; fi
+    done
+    # 盘上的 loop（system.sqsh 等）先摘，镜像自己的最后
+    for vr_pass in 1 2; do
+        for vr_x in $(printf '%s\n' "$vr_l" | awk 'NF { print $1 }'); do
+            vr_bf=$(cat /sys/block/$vr_x/loop/backing_file 2>/dev/null) || continue
+            case "$vr_bf" in */"$vr_img"|*/"$vr_img"" (deleted)") [ $vr_pass = 1 ] && continue ;; *) [ $vr_pass = 2 ] && continue ;; esac
+            vr_dv=/dev/$vr_x; [ -b "$vr_dv" ] || vr_dv=/dev/loop/${vr_x#loop}
+            losetup -d "$vr_dv" 2>/dev/null || true
+        done
+        sleep 1
+    done
+    vr_n=0
+    while [ $vr_n -lt 5 ] && [ -n "$(vr_loops "$vr_img" "$vr_sys")" ]; do
+        sleep 1; vr_n=$((vr_n + 1))
+    done
+    vr_left=$(vr_loops "$vr_img" "$vr_sys" | awk 'NF { printf "%s ", $1 }')
+    $vr_lg "sys reclaim: done, loops left: ${vr_left:-none}"
+    return 0
+}
+# END vd_sys_reclaim
+mini_rlog() { echo "[install] $*"; }
+# #447：旧版（Mini 0.4.89-0.4.90，#437 的问题）退出后系统盘可能只是延迟卸载了、loop 还被旧进程占着；
+# 这时再挂一次就是两个文件系统实例写同一个镜像（数据必坏），扩容时往镜像后面追加也一样。先清理旧一轮的占用者，还不行就不装。
+mini_sys_free() {
+    [ -z "$(mini_img_loops)" ] && return 0
+    mini_rlog "the system image is still on a loop device after unmounting: cleaning up what the previous run left behind"
+    vd_sys_reclaim veradroid-mini-sys.img "$SYS" mini_rlog
+    [ -z "$(mini_img_loops)" ] && return 0
+    vd_sys_reclaim veradroid-mini-sys.img "$SYS" mini_rlog scan
+    die "系统盘还在被上次的进程占用：请重启 Kindle 后再安装" "The system disk is still in use by a previous process: restart the Kindle, then install"
+}
+
 mini_mount_sys() {
     mkdir -p "$SYS" 2>/dev/null || true
     grep -q " $SYS " /proc/mounts 2>/dev/null && return 0
@@ -771,6 +988,40 @@ mini_mount_sys() {
     return 1
 }
 
+# BEGIN vd_img_unshort
+# 系统盘镜像文件比里面的文件系统短（#711：扩容做完之后死机，重启后文件变回扩容前的大小）：内核怎么都不肯挂，以前重装也只会报
+# “无法挂载系统盘”。没挂着时把文件补回文件系统的大小（每 8 MB 落盘一次），再完整检查。0 = 不用补 / 补好了；1 = 没补成（VSU_NEED = 还差多少 MB）
+vd_img_unshort() {
+    VSU_NEED=0
+    [ -f "$SYSTEM_IMG" ] || return 0
+    [ "$(dd if="$SYSTEM_IMG" bs=1 skip=1080 count=2 2>/dev/null | od -An -tx1 | tr -d ' \n')" = 53ef ] || return 0
+    vsu_b=$(dd if="$SYSTEM_IMG" bs=1 skip=1028 count=4 2>/dev/null | od -An -tu4 | tr -d ' \n'); vsu_l=$(dd if="$SYSTEM_IMG" bs=1 skip=1048 count=4 2>/dev/null | od -An -tu4 | tr -d ' \n')
+    case "$vsu_b$vsu_l" in ''|*[!0-9]*) return 0 ;; esac
+    [ "$vsu_l" -le 6 ] 2>/dev/null || return 0
+    set -- $(stat -c %s "$SYSTEM_IMG" 2>/dev/null | awk -v b="$vsu_b" -v l="$vsu_l" '{ f = b * (2 ^ l); printf "%d %d %d", (int($1 / 1024) < f), int($1 / 1048576), int((f + 1023) / 1024) }')
+    [ "${1:-0}" = 1 ] || return 0
+    vsu_o=$2; vsu_to=$3; vsu_f=$(df -kP /mnt/base-us 2>/dev/null | awk 'NR == 2 { printf "%d", $4 / 1024 }')
+    echo "[install] system image file is $vsu_o MB but its filesystem is $vsu_to MB (free ${vsu_f:-?} MB): extending the file back"
+    [ "${vsu_f:-0}" -ge $((vsu_to - vsu_o + 16)) ] || { VSU_NEED=$((vsu_to - vsu_o + 16 - ${vsu_f:-0})); return 1; }
+    say "正在修复系统盘..." "Repairing the system disk..."
+    # 文件长度不是整 MB：最后那不满 1 MB 里可能就是文件系统的块，从整 MB 处写零会盖掉它。先在末尾补齐到整 MB
+    vsu_r=$(stat -c %s "$SYSTEM_IMG" 2>/dev/null | awk '{ r = $1 % 1048576; printf "%d", (r ? 1048576 - r : 0) }')
+    if [ "${vsu_r:-0}" -gt 0 ]; then
+        [ $((vsu_r / 4096)) = 0 ] || dd if=/dev/zero bs=4096 count=$((vsu_r / 4096)) >> "$SYSTEM_IMG" 2>/dev/null || return 1
+        [ $((vsu_r % 4096)) = 0 ] || dd if=/dev/zero bs=1 count=$((vsu_r % 4096)) >> "$SYSTEM_IMG" 2>/dev/null || return 1
+        vsu_o=$((vsu_o + 1))
+    fi
+    while [ "$vsu_o" -lt "$vsu_to" ]; do
+        vsu_n=$((vsu_to - vsu_o)); [ "$vsu_n" -le 8 ] || vsu_n=8
+        ${LOWPRI:-} dd if=/dev/zero of="$SYSTEM_IMG" bs=1048576 count=$vsu_n seek=$vsu_o conv=notrunc 2>/dev/null || return 1
+        sync; vsu_o=$((vsu_o + vsu_n)); [ -z "${LOWPRI:-}" ] || sleep 1
+    done
+    vsu_e=$(command -v e2fsck 2>/dev/null) || { [ -x "$VD/bin/e2fsck" ] && vsu_e=$VD/bin/e2fsck; }
+    if [ -n "$vsu_e" ]; then "$vsu_e" -f -y "$SYSTEM_IMG" >/dev/null 2>&1; echo "[install] system image repaired: e2fsck rc=$?"; fi
+    return 0
+}
+# END vd_img_unshort
+
 # --- 5. Detect in-place update vs fresh install (auto-size image so WeRead never hits low-storage) ---
 UPDATE_MODE=0
 _free_kb=$(df -k /mnt/base-us | awk 'NR==2{print $4}')
@@ -797,7 +1048,8 @@ if [ -f "$SYSTEM_IMG" ]; then
     say "检测到已有安装，正在无损更新 VeraDroid Mini（保留微信读书与书库数据）..." \
         "Updating VeraDroid Mini in-place (preserving WeRead & user data)..."
     # Safely expand legacy 1280 MB image by +512 MB if /mnt/base-us has >= 1200 MB free
-    _img_bytes=$(wc -c < "$SYSTEM_IMG" 2>/dev/null || echo 0)
+    # stat，不用 wc -c：后者把一两 GB 的镜像从头读到尾，屏幕停在“检测到已有安装”好几分钟
+    _img_bytes=$(stat -c %s "$SYSTEM_IMG" 2>/dev/null || echo 0)
     _img_mb=$(( ${_img_bytes:-0} / 1048576 ))
     _r2fs=""
     _e2fs=""
@@ -809,6 +1061,7 @@ if [ -f "$SYSTEM_IMG" ]; then
         say "正在无损扩容系统盘（+${_add_mb} MB，避免微信读书提示空间不足）..." \
             "Expanding system image (+${_add_mb} MB)..."
         mini_umount_sys
+        mini_sys_free
         if dd if=/dev/zero bs=1048576 count="$_add_mb" >> "$SYSTEM_IMG" 2>/dev/null; then
             sync 2>/dev/null || true
             "$_e2fs" -fp "$SYSTEM_IMG" >/dev/null 2>&1 || true
@@ -868,6 +1121,10 @@ else
 fi
 
 mini_umount_sys
+mini_sys_free
+if ! vd_img_unshort && [ "$VSU_NEED" -gt 0 ]; then
+    die "系统盘文件缺了一截，修复还差 $VSU_NEED MB 空间。请先在 Kindle 上删掉一些文件，再重新安装" "The system disk file is incomplete. Free $VSU_NEED MB more storage, then install again"
+fi
 mini_mount_sys || die "无法挂载系统镜像 $SYSTEM_IMG" "Failed to mount $SYSTEM_IMG"
 printf '%s\n' "$MODEL" > "$SYS/model" 2>/dev/null || true
 chmod 644 "$SYS/model" 2>/dev/null || true
@@ -881,8 +1138,9 @@ rm -rf "$STAGE"
 mkdir -p "$STAGE"
 
 # Detect top-level prefix inside bundle (veradroid-mini/ or ./)
-TOP=$(tar -tzf "$BUNDLE" | head -n 1 | cut -d/ -f1)
-[ "$TOP" = "." ] && TOP=$(tar -tzf "$BUNDLE" | sed -n '2p' | cut -d/ -f2)
+mini_blist > /dev/null     # 先在当前 shell 里列好（管道里的子 shell 存不住）
+TOP=$(mini_blist | head -n 1 | cut -d/ -f1)
+[ "$TOP" = "." ] && TOP=$(mini_blist | sed -n '2p' | cut -d/ -f2)
 
 # Preserve user-edited mini-config.conf across upgrades
 SAVED_CONF=
@@ -894,8 +1152,8 @@ fi
 # Extract everything except the large rootfs tarball / SquashFS image (streamed separately into $SYS).
 # Kindle 的 busybox tar 不认 --exclude（不报错，直接忽略，GitHub #65）：145 MB 的 system.sqsh 会被一起解进 $STAGE，
 # 空间紧的机器静默 ENOSPC。改成列出顶层两级的条目、去掉这两个大文件，再按名字解（目录名会连带解出里面的东西）。
-_mdepth=2; tar -tzf "$BUNDLE" | grep -q '^\./veradroid-mini/' && _mdepth=3
-_members=$(tar -tzf "$BUNDLE" | cut -d/ -f1-$_mdepth | grep -v '/$' | grep -v -e 'veradroid-mini-rootfs\.tar\.gz$' -e 'system\.sqsh$' | sort -u)
+_mdepth=2; mini_blist | grep -q '^\./veradroid-mini/' && _mdepth=3
+_members=$(mini_blist | cut -d/ -f1-$_mdepth | grep -v '/$' | grep -v -e 'veradroid-mini-rootfs\.tar\.gz$' -e 'system\.sqsh$' | sort -u)
 [ -n "$_members" ] || die "安装包为空或已损坏" "Bundle is empty or corrupt"
 # shellcheck disable=SC2086
 $_nice tar -xzf "$BUNDLE" -C "$STAGE" $_members \
@@ -903,6 +1161,15 @@ $_nice tar -xzf "$BUNDLE" -C "$STAGE" $_members \
 
 SRC="$STAGE"
 [ -d "$STAGE/veradroid-mini" ] && SRC="$STAGE/veradroid-mini"
+# 更新防护（S20，0.4.91：common.sh 在老 BusyBox 的 sh 上语法错误，装上以后启动、在线更新都跑不了）：替换以前用这台机器
+# 自己的 sh 把新包里所有 .sh 解析一遍（sh -n，只解析不执行）；有没通过的就不装（旧的程序目录还没动），记进日志
+_shbad=$(find "$SRC" -type f -name '*.sh' 2>/dev/null | while IFS= read -r _f; do _e=$(sh -n "$_f" 2>&1) || printf '%s: %s\n' "${_f#$SRC/}" "$(printf '%s' "$_e" | head -n 1)"; done)
+if [ -n "$_shbad" ]; then
+    { echo "$(date) scripts in the new package do not parse on this device's sh ($(busybox 2>&1 | head -n 1)), NOT installed:"; printf '%s\n' "$_shbad"; } >> "$LOG" 2>/dev/null
+    rm -rf "$STAGE"
+    die "新版本的启动脚本在这台 Kindle 上校验没通过，没有安装（原来的版本没动；日志 veradroid-mini/logs/install.log）" \
+        "Scripts of the new version do not parse on this Kindle, not installed (the installed version is unchanged)"
+fi
 
 for _d in boot bin models entries kmod user0 apks kual; do
     if [ -d "$SRC/$_d" ]; then
@@ -970,16 +1237,121 @@ if [ -d /mnt/us ] && ! [ /mnt/us/veradroid-mini/screensaver -ef "$VD/screensaver
 fi
 
 # --- 7. Stream rootfs (+ optional gzip SquashFS system.sqsh) directly into $SYS ---
-SQSH_ENTRY=$(tar -tzf "$BUNDLE" | grep 'system\.sqsh$' | head -n 1 || true)
-ROOTFS_ENTRY=$(tar -tzf "$BUNDLE" | grep 'veradroid-mini-rootfs\.tar\.gz$' | head -n 1 || true)
+SQSH_ENTRY=$(mini_blist | grep 'system\.sqsh$' | head -n 1 || true)
+ROOTFS_ENTRY=$(mini_blist | grep 'veradroid-mini-rootfs\.tar\.gz$' | head -n 1 || true)
 [ -n "$ROOTFS_ENTRY" ] || die "安装包缺少 veradroid-mini-rootfs.tar.gz" "Bundle missing veradroid-mini-rootfs.tar.gz"
 if [ -n "$SQSH_ENTRY" ] && ! grep -qw squashfs /proc/filesystems 2>/dev/null; then
     die "当前内核不支持 SquashFS，请改用 ext4 离线包" "Kernel lacks SquashFS support"
 fi
 
+# BEGIN mini_dalvik（R63m，完整版 R63 / #469 的 Mini 版；tests/aot_keep_test.sh 摘出这一段来跑）
+# 编译缓存（$SYS/data/dalvik-cache 和 /data/app/*/oat）只在系统镜像真的变了时才清。以前每次安装 / 更新（auto-update.sh 下载本脚本
+# 重装、KUAL / 离线包重装都走这里）都无条件清掉：只改了宿主脚本的更新之后，第一次开机微信读书也要整包重编（几分钟、锁屏 / 很慢），
+# 开机时 slim_bootart_guard 又因为 .vd-bootart-sha 被删了再清一遍。
+# Mini 的系统镜像：/system 是只读的 system.sqsh（rootfs 里没有 system，只有 init 等几个文件）。它只在两种情况下换：
+#  - 安装 / 重装：离线包里带着整份 system.sqsh（各家族一份，12-07 以后没重做过），这里每次都重新写一遍；
+#  - 面板“检查更新”（mini-update.sh）：清单里有新 sqsh 才下载成 system.sqsh.new，下次开机 sqsh_apply_pending 换上；那条路不清缓存，
+#    开机的 slim_bootart_guard 按 boot.art 的 sha256 判断要不要清。
+# 所以比对依据：
+#  1. 新旧 system.sqsh 逐字节相同（cmp）= 系统一点没变：缓存全留，旧文件也留着（不换修改时间，hotboot 副本、sha 缓存都还有效）；
+#  2. 不同：把新旧镜像各自只读挂上，按完整版的办法列 framework / app / priv-app 每个文件的大小 + 修改时间（mksquashfs 保留源文件时间）。
+#     清单一样 → 全留；不一样但启动镜像（framework/<isa>/boot*.art / boot*.oat）那几行一样 → 只留启动镜像的缓存和应用的 odex
+#     （应用 odex 是对着 /system 里的启动镜像编的，启动镜像没变就还有效），其余清掉；启动镜像变了 → 全清；
+#  3. 拿不到旧清单（全新安装、旧镜像挂不上）或新镜像挂不上 → 照旧全清。
+# MiniStub 不算（安装器自己从线上换，下面单独清它的缓存）；宿主开机时换掉的文件若留了 X.vdorig 按原文件算（完整版 #469；
+# Mini 的 anrfix 是绑定挂载、不改镜像，这里只是防着以后的 ext4 布局）。保留时 .vd-bootart-sha 也留着，开机的 slim_bootart_guard
+# 再用 boot.art 的 sha256 核对一次（不一致仍会全清），所以判断错了也只是多编一次，不会让 ART 用错的 odex。
+MINI_OLD_IMG=; MINI_KEEP_DALVIK=; MINI_SQSH_SAME=; MINI_DALVIK_EARLY=
+MINI_DTMP=$VD/tmp/dalvik.$$
+mini_img_list() { # system 目录 -> 每行 “大小 修改时间 路径”，排好序
+    ( cd "$1" 2>/dev/null && find framework app priv-app -xdev -type f -exec stat -c '%s %Y %n' {} + 2>/dev/null ) \
+        | grep -v ' priv-app/MiniStub/' \
+        | awk '{ n++; l[n] = $0; p = $0; sub(/^[^ ]* [^ ]* /, "", p); f[n] = p
+                 if (p ~ /\.vdorig$/) { b = p; sub(/\.vdorig$/, "", b); o[b] = $1 " " $2 } }
+           END { for (i = 1; i <= n; i++) { if (f[i] ~ /\.vdorig$/) continue
+                     if (f[i] in o) print o[f[i]] " " f[i]; else print l[i] } }' | LC_ALL=C sort
+}
+mini_img_boot() { grep -E ' framework/[^/]+/boot[^/]*\.(art|oat)$' "$1"; }
+mini_img_sqsh_list() { # 镜像文件 输出文件：只读挂到临时目录、列清单、卸掉。挂不上 / 列不出返回 1
+    _mil_d=/tmp/vd-mini-img.$$; _mil_dev=; _mil_rc=0
+    mkdir -p "$_mil_d" 2>/dev/null || return 1
+    if ! mount -t squashfs -o ro,loop "$1" "$_mil_d" 2>/dev/null; then
+        # 老 BusyBox 的 mount -o loop 认不到 /dev/loop/N（3.0 / 4.1 内核）：自己找一个空闲的 loop
+        for _mil_dev in /dev/loop/[0-9]* /dev/loop[0-9]*; do
+            [ -b "$_mil_dev" ] || continue
+            losetup "$_mil_dev" >/dev/null 2>&1 && continue
+            losetup "$_mil_dev" "$1" 2>/dev/null || continue
+            mount -t squashfs -o ro "$_mil_dev" "$_mil_d" 2>/dev/null && break
+            losetup -d "$_mil_dev" 2>/dev/null || true
+            _mil_dev=
+        done
+        [ -n "$_mil_dev" ] || { rmdir "$_mil_d" 2>/dev/null || true; return 1; }
+    fi
+    mini_img_list "$_mil_d" > "$2" 2>/dev/null || _mil_rc=1
+    umount "$_mil_d" 2>/dev/null || umount -l "$_mil_d" 2>/dev/null || true
+    [ -n "$_mil_dev" ] && { losetup -d "$_mil_dev" 2>/dev/null || true; }
+    # mount -o loop 自己接的 loop：按文件找出来摘掉（BusyBox 卸载时一般已经摘了）
+    for _mil_b in /sys/block/loop*/loop/backing_file; do
+        [ "$(cat "$_mil_b" 2>/dev/null)" = "$1" ] || continue
+        _mil_n=${_mil_b%/loop/backing_file}; losetup -d "$(mini_loop_dev "${_mil_n##*/}")" 2>/dev/null || true
+    done
+    rmdir "$_mil_d" 2>/dev/null || true
+    [ "$_mil_rc" = 0 ] && [ -s "$2" ]
+}
+mini_dalvik_decide() { # 新镜像就位以后、清缓存之前调：设 MINI_KEEP_DALVIK（空 = 全清，1 = 全留，boot = 只留启动镜像和应用 odex）
+    MINI_KEEP_DALVIK=
+    if [ "$MINI_SQSH_SAME" = 1 ]; then
+        MINI_KEEP_DALVIK=1; echo "[install] dalvik-cache: kept (system.sqsh byte-identical to the installed one)"; return 0
+    fi
+    [ -n "$MINI_OLD_IMG" ] && [ -s "$MINI_OLD_IMG" ] || { echo "[install] dalvik-cache: wipe (no old system listing: fresh install or old image not readable)"; return 0; }
+    if [ -f "$SYS/system.sqsh" ]; then
+        mini_img_sqsh_list "$SYS/system.sqsh" "$MINI_DTMP/img.new" || { echo "[install] dalvik-cache: wipe (new system.sqsh could not be mounted to list it)"; return 0; }
+    else
+        mini_img_list "$SYS/rootfs/system" > "$MINI_DTMP/img.new" 2>/dev/null || true
+        [ -s "$MINI_DTMP/img.new" ] || { echo "[install] dalvik-cache: wipe (new rootfs has no system files)"; return 0; }
+    fi
+    _md_diff=$(diff -u "$MINI_OLD_IMG" "$MINI_DTMP/img.new" 2>/dev/null | grep -c '^[-+][0-9]' || true)
+    if cmp -s "$MINI_OLD_IMG" "$MINI_DTMP/img.new"; then
+        MINI_KEEP_DALVIK=1; echo "[install] dalvik-cache: kept (framework and system apps unchanged, $(wc -l < "$MINI_DTMP/img.new" | tr -d ' ') files)"
+    elif mini_img_boot "$MINI_OLD_IMG" > "$MINI_DTMP/boot.old" && [ -s "$MINI_DTMP/boot.old" ] &&
+         mini_img_boot "$MINI_DTMP/img.new" > "$MINI_DTMP/boot.new" && cmp -s "$MINI_DTMP/boot.old" "$MINI_DTMP/boot.new"; then
+        MINI_KEEP_DALVIK=boot
+        echo "[install] dalvik-cache: wipe all but the boot image (system files changed: $_md_diff lines differ, e.g. $(diff -u "$MINI_OLD_IMG" "$MINI_DTMP/img.new" 2>/dev/null | grep '^[-+][0-9]' | head -n 2 | tr '\n' ' '); boot image unchanged ($(wc -l < "$MINI_DTMP/boot.new" | tr -d ' ') files), app odex kept)"
+    else
+        echo "[install] dalvik-cache: wipe (boot image changed: $_md_diff lines differ, e.g. $(diff -u "$MINI_OLD_IMG" "$MINI_DTMP/img.new" 2>/dev/null | grep '^[-+][0-9]' | grep -E ' framework/[^/]+/boot' | head -n 2 | tr '\n' ' '))"
+    fi
+    return 0
+}
+mini_dalvik_clean() { # 清缓存处调
+    case "$MINI_KEEP_DALVIK" in
+    1)  # 系统没变：只删 MiniStub 的（安装器可能从线上换了它）
+        rm -f "$SYS"/data/dalvik-cache/*/*@MiniStub@* 2>/dev/null || true ;;
+    boot)
+        for _mdc_f in "$SYS"/data/dalvik-cache/* "$SYS"/data/dalvik-cache/*/*; do
+            [ -f "$_mdc_f" ] || [ -L "$_mdc_f" ] || continue      # 启动镜像的 .oat 可能是指向 /system 的符号链接（宿主上看是断的）
+            case "${_mdc_f##*/}" in system@framework@boot*.art|system@framework@boot*.oat) ;; *) rm -f "$_mdc_f" 2>/dev/null || true ;; esac
+        done ;;
+    *)  rm -rf "$SYS/data/dalvik-cache"/* "$SYS/data/app"/*/oat "$SYS/data/.vd-bootart-sha" 2>/dev/null || true ;;
+    esac
+    rm -rf "$MINI_DTMP" 2>/dev/null || true
+}
+# END mini_dalvik
+rm -rf "$MINI_DTMP"; mkdir -p "$MINI_DTMP" 2>/dev/null || true
+# 旧系统在 rootfs 里（ext4 布局，没有 system.sqsh）：rootfs 换掉之前先列清单
+if [ ! -f "$SYS/system.sqsh" ] && [ -d "$SYS/rootfs/system/framework" ]; then
+    mini_img_list "$SYS/rootfs/system" > "$MINI_DTMP/img.old" 2>/dev/null && [ -s "$MINI_DTMP/img.old" ] && MINI_OLD_IMG=$MINI_DTMP/img.old || true
+fi
+
 # Free transient caches/swapfile if needed so in-place update never hits ENOSPC (never touches $SYS/data user files)
-rm -rf "$SYS/rootfs.old" "$SYS/system.sqsh.new" "$SYS/data/dalvik-cache"/* 2>/dev/null || true
+rm -rf "$SYS/rootfs.old" "$SYS/system.sqsh.new" 2>/dev/null || true
 _sys_free_kb=$(df -k "$SYS" 2>/dev/null | awk 'NR==2{print $4}' || echo 0)
+# 编译缓存以前在这里每次都清（腾地方）；现在只在空间真的紧时才清（R63m）
+if [ "${_sys_free_kb:-0}" -lt 358400 ] && [ -d "$SYS/data/dalvik-cache" ]; then
+    rm -rf "$SYS/data/dalvik-cache"/* 2>/dev/null || true
+    MINI_DALVIK_EARLY=1
+    echo "[install] dalvik-cache: freed before writing the system image (free=${_sys_free_kb}KB < 358400KB)"
+    _sys_free_kb=$(df -k "$SYS" 2>/dev/null | awk 'NR==2{print $4}' || echo 0)
+fi
 if [ "${_sys_free_kb:-0}" -lt 358400 ] && [ -f "$SYS/vdswap.img" ]; then
     echo "[install] freeing transient $SYS/vdswap.img before rootfs update (free=${_sys_free_kb}KB)"
     rm -f "$SYS/vdswap.img" 2>/dev/null || true
@@ -990,10 +1362,23 @@ if [ -n "$SQSH_ENTRY" ]; then
     $_nice tar -xOzf "$BUNDLE" "$SQSH_ENTRY" > "$SYS/system.sqsh.new" \
         || die "写入 system.sqsh 失败" "Failed to extract system.sqsh"
     chmod 644 "$SYS/system.sqsh.new" 2>/dev/null || true
-    mv -f "$SYS/system.sqsh.new" "$SYS/system.sqsh"
+    if [ -f "$SYS/system.sqsh" ] && cmp -s "$SYS/system.sqsh" "$SYS/system.sqsh.new" 2>/dev/null; then
+        rm -f "$SYS/system.sqsh.new"; MINI_SQSH_SAME=1
+        echo "[install] system.sqsh unchanged (byte-identical), kept the installed copy"
+    else
+        if [ -f "$SYS/system.sqsh" ] && [ -z "$MINI_OLD_IMG" ]; then
+            mini_img_sqsh_list "$SYS/system.sqsh" "$MINI_DTMP/img.old" && MINI_OLD_IMG=$MINI_DTMP/img.old \
+                || echo "[install] old system.sqsh could not be mounted to list it"
+        fi
+        mv -f "$SYS/system.sqsh.new" "$SYS/system.sqsh"
+        rm -f "$SYS/.sqsh.sha256" 2>/dev/null || true     # 记的是旧镜像的 sha256（mini-update.sh 缺了会自己重算）
+    fi
 else
     say "正在解压 Micro-AOSP 系统镜像（约 1-2 分钟）..." "Extracting Micro-AOSP rootfs (1-2 min)..."
-    rm -f "$SYS/system.sqsh" 2>/dev/null || true
+    if [ -f "$SYS/system.sqsh" ] && [ -z "$MINI_OLD_IMG" ]; then
+        mini_img_sqsh_list "$SYS/system.sqsh" "$MINI_DTMP/img.old" && MINI_OLD_IMG=$MINI_DTMP/img.old || true
+    fi
+    rm -f "$SYS/system.sqsh" "$SYS/.sqsh.sha256" 2>/dev/null || true
 fi
 
 rm -rf "$SYS/rootfs.new"
@@ -1053,7 +1438,9 @@ chown 1000:1000 "$SYS/data/misc/profiles" "$SYS/data/misc/profiles/cur" \
 chmod 0771 "$SYS/data/misc/profiles" "$SYS/data/misc/profiles/cur" \
     "$SYS/data/misc/profiles/cur/0" "$SYS/data/misc/profiles/ref" \
     "$SYS/data/data" "$SYS/data/app" 2>/dev/null || true
-rm -rf "$SYS/data/dalvik-cache"/* "$SYS/data/app"/*/oat "$SYS/data/.vd-bootart-sha" 2>/dev/null || true
+# 编译缓存：系统镜像没变就留着（R63m，见上面 mini_dalvik），以前这里每次都清
+mini_dalvik_decide
+mini_dalvik_clean
 [ -f "$VD/version" ] && cp -f "$VD/version" "$SYS/version"
 
 # --- 8. Create user APK drop folder & stage preinstall APKs ---
@@ -1175,7 +1562,7 @@ else
     echo "[install] WeRead already installed in data/app; skipping WeRead auto-download"
 fi
 
-# --- 9. Clean old installer/clutter entries & place ONLY ONE pure-ASCII launcher ---
+# --- 9. Clean old installer/clutter entries & place the pure-ASCII launcher + update entry (#571) ---
 # Kindle's sh_integration launcher requires pure ASCII filenames; Chinese title & cover
 # are rendered from "# Name:" (line 2) and "# Icon:" (line 4) inside VeraDroid-Mini.sh.
 for _doc in /mnt/us/documents /mnt/base-us/documents; do
@@ -1186,6 +1573,7 @@ for _doc in /mnt/us/documents /mnt/base-us/documents; do
         "VeraDroid-Mini-Install.sh" \
         "VeraDroid-Mini-Uninstall.sh" \
         "VeraDroid-Mini.sh" \
+        "VeraDroid-Mini-Update.sh" \
         "bootstrap-mini.sh"; do
         rm -f "$_doc/$_old" 2>/dev/null || true
         rm -rf "$_doc/$_old.sdr" "$_doc/${_old%.sh}.sdr" 2>/dev/null || true
@@ -1206,6 +1594,11 @@ exec sh /mnt/base-us/veradroid-mini/boot/veradroid.sh >/dev/null 2>&1 </dev/null
 EOF
     fi
     chmod 755 "/mnt/us/documents/VeraDroid-Mini.sh" 2>/dev/null || true
+    for _ue in "$VD/boot/entries/VeraDroid-Mini-Update.sh" "$VD/entries/VeraDroid-Mini-Update.sh"; do
+        [ -f "$_ue" ] || continue
+        cp -f "$_ue" "/mnt/us/documents/VeraDroid-Mini-Update.sh" 2>/dev/null && chmod 755 "/mnt/us/documents/VeraDroid-Mini-Update.sh" 2>/dev/null || true
+        break
+    done
 fi
 
 if [ -d /mnt/us/extensions ] && [ -d "$VD/kual/VeraDroid-Mini" ]; then

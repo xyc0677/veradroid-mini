@@ -41,6 +41,7 @@ final class MiniUninstall {
         new InkUi.Builder(a)
                 .title(purge ? "确认全部删除？" : "确认卸载？")
                 .message(msg)
+                .destructive()   // #406：右边实心主按钮 = 取消（默认焦点），卸载在左边灰字弱化
                 .negative("取消", null)
                 .positive(purge ? "全部删除" : "卸载", new Runnable() {
                     @Override

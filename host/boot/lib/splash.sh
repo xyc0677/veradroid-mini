@@ -48,12 +48,30 @@ splash_begin() {
     $FBINK -q -f -s
 }
 
+# 开机画面在后台画（splash_begin + 第一格进度；同完整版）：fbink 每画一段字都要读一遍字体，老机型上整屏画完要好几秒
+# （kv 模拟器 6.4 s），以前显示桥、触摸、容器都要等它画完才开始。fbink 探测（拿到可用的 FBINK，
+# display_prepare 要用它读屏幕几何）仍在前台做。之后再画进度条（splash_update）之前先 splash_wait：两个 fbink 同时画同一块会花屏。
+splash_bg() {
+    fbink_probe || return 0
+    ( splash_begin "$@"; splash_update 12 ) </dev/null &
+    echo $! > $W/splash.pid
+}
+splash_wait() {
+    sw_p=$(cat $W/splash.pid 2>/dev/null); rm -f $W/splash.pid
+    [ -n "$sw_p" ] || return 0
+    sw_i=0; while kill -0 "$sw_p" 2>/dev/null && [ $sw_i -lt 150 ]; do usleep 100000; sw_i=$((sw_i + 1)); done
+    return 0
+}
+
 # 后台停 Kindle 服务（512 MB 机型连书库 KPPMainApp 一起停）时，X 会把桌面背景重画成白色，盖掉开机画面的字
 # （PW3 模拟器实测：帧缓冲里只剩进度条）。等停完再画一遍（同一句诗），开机还没完成才画。
 splash_after_stop() {
     fbink_probe || return 0
     i=0; while [ ! -f $FWD/stopdone ] && [ $i -lt 60 ]; do sleep 1; i=$((i + 1)); done
     sleep 2
+    # 后台的第一遍（splash_bg）还没画完：等它画完再重画，两个 fbink 不同时画（不删 splash.pid，veradroid.sh 的 splash_wait 还要用）
+    sas_p=$(cat $W/splash.pid 2>/dev/null); sas_i=0
+    while [ -n "$sas_p" ] && kill -0 "$sas_p" 2>/dev/null && [ $sas_i -lt 150 ]; do usleep 100000; sas_i=$((sas_i + 1)); done
     [ -f $X/ctl/sleep ] || return 0
     SPLASH_KEEP=1 splash_begin "" "${PCT:-20}"
 }
@@ -129,6 +147,10 @@ sp_info() { # 第一行：已用时间 + 正在优化哪个应用；第二行：
     # 慢了：告诉用户真的能做什么（2026-11-29：以前这里叫用户去强制重启，重启后再启动照样卡，屏幕还黑了）。
     # 能回 Kindle 的手势按设置里真绑了“回 Kindle”的来写（默认左下角长按 2 秒）；卡住 N 分钟没动静宿主会自己回 Kindle，不用等 10 分钟
     [ $e -ge 180 ] && i2="比平常慢，多半在优化应用，再等等。$(sp_escape_hint)卡住 $(( ${BW_QUIET_S:-300} / 60 )) 分钟没进展会自动回到 Kindle"
+    if [ -f $W/exit.ask ]; then      # 开机时手势回 Kindle 要做两次（action.sh boot_exit_ok）
+        _sa=; read -r _sa < $W/exit.ask 2>/dev/null; _sn=; read -r _sn _ < /proc/uptime 2>/dev/null; _sn=${_sn%%.*}
+        case "$_sa$_sn" in ''|*[!0-9]*) ;; *) [ -n "$_sa" ] && [ $((_sn - _sa)) -le 20 ] && i2="要回 Kindle：请再长按一次同一个角。不用管它就继续启动" ;; esac
+    fi
 }
 # 进度框上方固定两行“进去以后怎么回 Kindle”（2026-12-08：群里 2533 个提问里“怎么退出微读 / 回 Kindle”是问得最多的一类，
 # 很多人不知道要从屏幕最上沿往下拉面板）。只在开机画面画一次，跟着整屏刷新出来，不额外刷新。
@@ -170,7 +192,7 @@ sp_draw() { # pct 文字 [norefresh]
 # 每轮 boot_watch 调：离上次画超过 5 秒就只重画“已用时间”那两行（很小的一块局部刷新）
 splash_tick() {
     [ -f $W/splash.on ] && [ -n "$FBINK" ] || return 0
-    [ $(( $(date +%s) - $(cat $W/splash.last 2>/dev/null || echo 0) )) -ge 5 ] || return 0
+    [ $W/exit.ask -nt $W/splash.last ] || [ $(( $(date +%s) - $(cat $W/splash.last 2>/dev/null || echo 0) )) -ge 5 ] || return 0
     sp_geom || return 0
     sp_info
     vp_t $SPTX $SPI1 $G_BARW $(vp_sc 48) $(vp_sc 30) "$VP_FZB" BLACK WHITE 0 "$i1"

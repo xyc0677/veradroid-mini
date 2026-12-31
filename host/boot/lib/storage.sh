@@ -139,6 +139,19 @@ st_notify_flush() {
 }
 
 # 目标大小行不行。行就什么都不输出；不行输出原因：nan same small nospace fatlimit toobig
+# #675：自动扩容以后删了书，多占的地方能还多少。打印“能还多少 MB 缩到多少 MB”，没得还打印“0 0”。
+# 还完以后里面至少还剩 ST_BACK_FREE（离自动扩容的线 200 MB 远一点，别刚还就又扩）；不小于 sysgrow.sh 的目标大小（小了下次启动又会扩回去）；
+# 省不到 ST_BACK_MIN 就不折腾。只算，不动手。
+ST_BACK_FREE=600; ST_BACK_MIN=256
+st_back() {
+    [ -f "$SYSTEM_IMG" ] && st_mounted && [ ! -d $ST_LOCK ] && [ ! -f $ST_STATE ] && [ ! -f $ST_PENDING ] || { echo "0 0"; return 0; }
+    st_tool resize2fs >/dev/null && st_tool e2fsck >/dev/null || { echo "0 0"; return 0; }
+    st_calc
+    sb_to=$(( (ST_FS_USED + ST_BACK_FREE + 63) / 64 * 64 ))
+    [ $sb_to -ge "$ST_MIN" ] || sb_to=$ST_MIN
+    [ $sb_to -ge "${SG_TARGET:-1280}" ] || sb_to=${SG_TARGET:-1280}
+    if [ $((ST_IMG - sb_to)) -ge $ST_BACK_MIN ]; then echo "$((ST_IMG - sb_to)) $sb_to"; else echo "0 0"; fi
+}
 st_check() { # MB（先 st_calc）
     st_num "$1" || { echo nan; return 1; }
     d=$(($1 - ST_IMG)); [ $d -lt 0 ] && d=$((-d))
@@ -249,6 +262,23 @@ st_needs_fill() {
 st_fill() {   # 镜像没挂着、刚 e2fsck -f 过
     r=$(st_tool resize2fs) || return 1
     "$r" "$SYSTEM_IMG" >> $ST_LOG 2>&1
+}
+# 镜像文件比里面的文件系统短（#711，PW5：自动扩容早就做完了，之后死机，重启后文件又变回扩容前的大小）：内核报 bad geometry，
+# 怎么挂都挂不上，e2fsck 也不肯修。把文件补回文件系统的大小，再完整检查一遍；少掉的那段里写过的东西找不回来，其余都在。
+st_short() { fk=$(st_fs_kb) || return 1; ik=$(st_img_kb); [ -n "$ik" ] && [ "$fk" -gt "$ik" ]; }
+# 0 = 补好了；1 = 没补成（SM_ERR / SM_NEED 说明原因，veradroid.sh 拿去提示）。镜像必须没挂着
+st_unshort() {
+    us_from=$(st_img_mb); us_to=$(( ($(st_fs_kb) + 1023) / 1024 ))
+    us_kf=$(df -kP /mnt/base-us 2>/dev/null | awk 'NR == 2 { printf "%d", $4 / 1024 }')
+    st_log "image file is $us_from MB but its filesystem is $us_to MB (kindle free ${us_kf:-?} MB): extending the file back"
+    if st_isfat && [ "${us_kf:-0}" -lt $((us_to - us_from + 16)) ]; then
+        SM_ERR=short; SM_NEED=$((us_to - us_from + 16 - ${us_kf:-0})); st_log "not enough room: $SM_NEED MB short"; return 1
+    fi
+    type splash >/dev/null 2>&1 && splash "VeraDroid：正在修复系统盘，请稍候…" 36
+    if { if type sg_extend >/dev/null 2>&1; then sg_extend "$us_to"; else st_extend "$us_to"; fi; } && st_fsck; then
+        st_last ok grow "$us_from" "$us_to" file-was-short; return 0
+    fi
+    SM_ERR=short; SM_NEED=0; st_last failed grow "$us_from" "$us_to" file-was-short; return 1
 }
 
 # storage_mount 在挂载前调：把上次没做完的调整收尾。返回 1 = 另一个进程正在调整，现在不能挂。
@@ -373,12 +403,18 @@ st_request() {
 st_auto_tick() {
     [ -f "$SYSTEM_IMG" ] || return 0
     st_notify_flush
+    # 系统盘剩余空间变得慢：每 ST_CHECK_EVERY（3）轮，约一分钟看一次。以前每轮两次 df | awk 加一次 grep（走查 12-25 Mini 按函数的表：
+    # 占看门狗进程的 7%）。上次看到剩余不到 2×ST_LOW（快到自动扩容的线）、或还没看过时，每轮都看。ST_CHECK_EVERY=1 = 每轮都看。
+    ST_TN=$(( ${ST_TN:-0} + 1 ))
+    _st_ev=${ST_CHECK_EVERY:-3}; case "$_st_ev" in ''|0|*[!0-9]*) _st_ev=3 ;; esac
+    [ "${ST_NEAR:-1}" = 1 ] || [ "$_st_ev" = 1 ] || [ $((ST_TN % _st_ev)) = 1 ] || return 0
     type sg_low_tick >/dev/null 2>&1 && sg_low_tick
     st_auto_on || return 0
     st_locked_by_other && return 0
     [ -f $ST_PENDING ] && return 0
     f=$(df -kP "$SYS" 2>/dev/null | awk 'NR == 2 { printf "%d", $4 / 1024 }')
     st_num "$f" || return 0
+    if [ "$f" -lt $((ST_LOW * 2)) ] 2>/dev/null; then ST_NEAR=1; else ST_NEAR=0; fi
     [ "$f" -lt $ST_LOW ] || { rm -f $W/st.full; return 0; }
     # Online resize2fs already failed after extending the image in this boot: wait for next-boot offline resize2fs
     [ -f $W/st.online_fail ] && return 0

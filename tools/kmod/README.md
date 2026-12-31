@@ -17,5 +17,5 @@
 | `smoke.sh` + `kmod-test.sh` | 模拟器里 insmod、`bindertest`（协议 7、context manager、事务往返）、zram 交换、rmmod；`kmod-test.sh` 也是给真机用户的测试脚本（只在内存里加载） |
 | `kt3gate.sh` + `emu_lib_wd.sh` | 模拟器上用真实安装器装离线包、开机到 `sys.boot_completed`、截屏、退出。`emu_lib_wd.sh` 启动 QEMU 时带 `-action watchdog=debug`（build host 忙时模拟看门狗会把 Kindle 复位） |
 | `diagev.sh` / `coverage.py` | 从用户诊断统计真机加载 / 开机记录；生成覆盖表 |
-| `vdloop/` + `build-vdloop.sh` | vdloop.ko：没有重复页缓存的 loop（3.0 / 3.10 / 4.1 内核没有 LOOP_SET_DIRECT_IO），见 `vdloop/README.md`。每个套件一份，放在 `host/boot/kmod/extra/<uname -r>/[<套件>/]`；4.1.15 按设备 CRC 表挑构建。默认不用（`$VD/state/loop-kmod`） |
-| `zram-lz4/` | 3.0.35 / 3.10.53 的 staging zram（只有 LZO）加 lz4（亚马逊 4.1.15 的 lib/lz4 改名后编进 zram.ko），`comp_algorithm` 属性；`build-zram-lz4.sh` 出 `host/boot/kmod/extra/` 下的 zram.ko。`ZRAM_LZ4=1` 才用（kmod.sh 加 `vd_lz4=1`） |
+| `vdloop/` + `build-vdloop.sh` | vdloop.ko：没有重复页缓存的 loop（3.0 / 3.10 / 4.1 内核没有 LOOP_SET_DIRECT_IO），见 `vdloop/README.md`。每个套件一份，放在 `host/boot/kmod/extra/<uname -r>/[<套件>/]`；4.1.15 按设备 CRC 表挑构建。默认加载（`$VD/state/loop-kmod` 写 0 关掉）。打包后用 `tests/boot_pkg_kmod_test.sh <启动包>` 核对包里的 kmod 和仓库一致 |
+| `zram-lz4/` | 3.0.35 / 3.10.53 的 staging zram（只有 LZO）加 lz4（亚马逊 4.1.15 的 lib/lz4 改名后编进 zram.ko），`comp_algorithm` 属性；`build-zram-lz4.sh` 出 `host/boot/kmod/extra/` 下的 zram.ko。`ZRAM_LZ4=1` 才用（kmod.sh 加 `vd_lz4=1`）；对比数据见 `zram-lz4/README.md` |

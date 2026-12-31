@@ -79,7 +79,14 @@ wa_request() { # 编号
 
 # The leading newline ends any half line an app left in the FIFO (audit r108 #3B): without it "junk" + "<token> install ..." became one line
 # and the token was no longer first. The junk line that results is an unknown verb and ignored.
-wa_trusted() { [ -n "${CMD_TOK:-}" ] && printf '\n%s %s\n' "$CMD_TOK" "$*" > $X/ctl/cmd; }
+wa_trusted() {
+    [ -n "${CMD_TOK:-}" ] && [ -p "$X/ctl/cmd" ] || return 1
+    if type vd_timeout >/dev/null 2>&1; then
+        vd_timeout 3 sh -c 'printf "\n%s %s\n" "$1" "$2" > "$3"' sh "$CMD_TOK" "$*" "$X/ctl/cmd"
+    else
+        printf '\n%s %s\n' "$CMD_TOK" "$*" > $X/ctl/cmd
+    fi
+}
 # "fifo": VeraHome's way to send the verbs the FIFO now refuses from other apps (cmd.sh gate): the whole line is the data line of the request.
 wa_fifo() { # 一整行命令
     [ -n "$1" ] || return 1
@@ -257,7 +264,7 @@ wa_do() { # 编号 uid 动词 参数 数据
 #   再 ln 成正式名字（已存在就加 " (2)"…，绝不覆盖），最后删掉临时名和源文件。
 WA_LIBDIR=/mnt/base-us/documents
 wa_libput() { # 编号 uid 文件名
-    id=$1; lu=$2; name=$(printf '%s' "$3" | tr -d '\000-\037\177' | head -c 200)
+    id=$1; lu=$2; name=$(printf '%s' "$3" | tr -d '\000-\037\177' 2>/dev/null | head -c 200)
     case "$id" in ''|*[!0-9a-f]*) echo "error=badid"; return 0 ;; esac
     src=
     for _cand in "$SYS/data/user/0/$WA_PKG/files/libput/$id.part" "$SYS/data/data/$WA_PKG/files/libput/$id.part"; do
@@ -475,7 +482,7 @@ wa_sshstate() {
             [ -n "$fp" ] && echo "ssh.fingerprint=SHA256:$(printf '%s' "$fp" | wa_clean 60)"
         fi
     fi
-    wa_ssh_validkeys | awk -F'\t' '{ na = split($2, a, " "); c = ""; for (i = 3; i <= na; i++) c = c (c == "" ? "" : " ") a[i]
+    wa_ssh_validkeys | awk -F'\t' '{ na = split($2, a, " "); c = ""; for (i = 3; i <= na; i++) c = c "" (c == "" ? "" : " ") a[i]
         gsub(/[^A-Za-z0-9@._+:= -]/, "", c); printf "ssh.key=%d|%s|%s|%s\n", ++k, a[1], substr(a[2], length(a[2]) - 11), substr(c, 1, 60) }'
     [ -f "$WA_SSHB/my-public-keys.txt" ] && echo "ssh.keyfile=1" || echo "ssh.keyfile=0"
     tail -1 "$WA_SSHB/ssh.log" 2>/dev/null | wa_clean 160 | sed 's/^/ssh.last=/'
@@ -603,7 +610,7 @@ wa_adbstate() {
     echo "adb.ip=$ip"
     u=$(cat $W/adb.until 2>/dev/null); now=$(cut -d. -f1 /proc/uptime)
     case "$u" in ''|*[!0-9]*) ;; *) [ "$u" -gt "$now" ] && echo "adb.left=$(( (u - now + 59) / 60 ))" ;; esac
-    wa_adb_validkeys | awk '{ c = ""; for (i = 3; i <= NF; i++) c = c (c == "" ? "" : " ") $i
+    wa_adb_validkeys | awk '{ c = ""; for (i = 3; i <= NF; i++) c = c "" (c == "" ? "" : " ") $i
         gsub(/[^A-Za-z0-9@._+:= -]/, "", c); printf "adb.key=%d|%s|%s\n", ++k, substr($2, 689, 12), substr(c, 1, 60) }'
 }
 wa_adbstart() { # 分钟（5..240，默认 30）

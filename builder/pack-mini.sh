@@ -100,7 +100,7 @@ normalize_perms() { # dir
     _d=$1
     find "$_d" -type d -exec chmod 0755 {} +
     find "$_d" -type f -exec chmod 0644 {} +
-    chmod 0755 "$_d/bin/"* "$_d/boot/"*.sh "$_d/boot/direct-boot/"*.sh "$_d/entries/"*.sh "$_d/kual/VeraDroid-Mini/"*.sh "$_d/bootstrap-mini.sh" 2>/dev/null || true
+    chmod 0755 "$_d/bin/"* "$_d/boot/"*.sh "$_d/boot/direct-boot/"*.sh "$_d/entries/"*.sh "$_d/kual/VeraDroid-Mini/"*.sh "$_d/boot/kual/VeraDroid-Mini/"*.sh "$_d/boot/kual/veradroid-mini-manager/"*.sh "$_d/boot/kual/veradroid-mini-manager/bin/"*.sh "$_d/bootstrap-mini.sh" 2>/dev/null || true
     [ -f "$_d/boot/lib/auto-update.sh" ] && chmod 0755 "$_d/boot/lib/auto-update.sh"
     [ -f "$_d/libandroid_runtime.so" ] && chmod 0755 "$_d/libandroid_runtime.so"
     return 0
@@ -142,6 +142,8 @@ verify_bundle() { # tarball fam
         veradroid-mini/boot/direct-boot/disable-direct-boot.sh \
         veradroid-mini/boot/direct-boot/return-kindle.sh \
         veradroid-mini/entries/VeraDroid-Mini.sh \
+        veradroid-mini/entries/VeraDroid-Mini-Update.sh \
+        veradroid-mini/boot/library-update.sh \
         veradroid-mini/entries/VeraDroid-Mini-Uninstall.sh; do
         if ! printf '%s\n' "$_lst" | grep -qE "^-rwx.* ${_req}$"; then
             echo "ERROR: missing or non-executable $_req in $_tb" >&2
@@ -214,6 +216,8 @@ pack_family() { # fam
     if [ -d "$REPO_DIR/host/bin/$_fam" ]; then
         cp -a "$REPO_DIR/host/bin/$_fam/." "$_pkg/bin/"
     fi
+    # #767：老的 vdbtkeys 不认 --epd-fifo（只会往完整版的管道发），蓝牙翻页器翻页没有动画。新编的放 host/bin/vdbtkeys 会盖掉它
+    grep -q -e '--epd-fifo' "$_pkg/bin/vdbtkeys" || echo "WARNING: $_fam bin/vdbtkeys is an old build (no --epd-fifo): Bluetooth page turns will have no animation" >&2
     # Optional Wave 3 native FBInk panel binary (override via VDMINIPANEL_BIN if built externally)
     if [ -n "${VDMINIPANEL_BIN:-}" ] && [ -f "$VDMINIPANEL_BIN" ]; then
         cp -f "$VDMINIPANEL_BIN" "$_pkg/bin/vdminipanel"
@@ -229,6 +233,11 @@ pack_family() { # fam
     if [ -d "$REPO_DIR/installer/kual/extensions/VeraDroid-Mini" ]; then
         mkdir -p "$_pkg/kual"
         cp -a "$REPO_DIR/installer/kual/extensions/VeraDroid-Mini" "$_pkg/kual/VeraDroid-Mini"
+        # 启动包里也放一份（framework.sh kual_plugin_ensure；在线更新包同样带着）
+        mkdir -p "$_pkg/boot/kual"
+        cp -a "$REPO_DIR/installer/kual/extensions/VeraDroid-Mini" "$_pkg/boot/kual/VeraDroid-Mini"
+        cp -a "$REPO_DIR/host/manager/kual/veradroid-mini-manager" "$_pkg/boot/kual/veradroid-mini-manager"
+        cp -f "$REPO_DIR/host/manager/veradroid-mini-manager.sh" "$_pkg/boot/kual/veradroid-mini-manager/veradroid-mini-manager.sh"
     fi
 
     # Include architecture/binder-matched standalone Micro-AOSP rootfs (ZERO VeraHome, includes MiniStub.apk)

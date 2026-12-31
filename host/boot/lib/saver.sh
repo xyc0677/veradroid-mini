@@ -66,7 +66,7 @@ saver_cached() {   # 桌面转好的灰度 PNG：有、不是链接、.src 和�
 }
 saver_complete() { # 没传完 / 截断的 JPEG、PNG（fbink 照样画出半张，剩下黑的灰的）：最后 4 KB 里要有 FF D9 / IEND（桌面 SaverFormat.complete 同一规则）
     case "$skind" in
-    jpeg) tail -c 4096 "$1" 2>/dev/null | od -An -v -tx1 2>/dev/null | tr '\n' ' ' | tr -s ' ' | grep -q 'ff d9' ;;
+    jpeg) tail -c 4096 "$1" 2>/dev/null | od -An -v -tx1 2>/dev/null | tr '\n' ' ' 2>/dev/null | tr -s ' ' 2>/dev/null | grep -q 'ff d9' ;;
     png) tail -c 4096 "$1" 2>/dev/null | grep -q IEND ;;
     *) return 0 ;;
     esac
@@ -77,7 +77,7 @@ saver_resolve() {  # 进屏保时这张图真正要画的文件（设 sdraw；�
     saver_kind "$1"
     case "$skind" in
     png|jpeg|gif|bmp)
-        if [ "$(wc -c < "$1" | tr -d ' ')" -gt $SAVER_MAX1 ]; then t "screensaver: skipped $1 (bigger than 32 MB: too slow to decode while going to sleep)"
+        if [ "$(stat -Lc %s "$1" 2>/dev/null || wc -c < "$1" | tr -d ' ')" -gt $SAVER_MAX1 ]; then t "screensaver: skipped $1 (bigger than 32 MB: too slow to decode while going to sleep)"
         elif saver_complete "$1"; then sdraw=$1; else t "screensaver: skipped $1 ($skind file is cut short)"; fi ;;
     '') t "screensaver: skipped $1 (not an image this Kindle can show)" ;;
     webp) t "screensaver: skipped $1 (webp: open 设置 → 屏保 once so the launcher converts it)" ;;
@@ -102,7 +102,7 @@ saver_cmd() {
             [ -f "$f" ] && [ ! -L "$f" ] || continue
             saver_is_img "$f" || continue
             case "${f##*/}" in default.png|default.PNG) continue ;; esac
-            sz=$(wc -c < "$f" | tr -d ' ')
+            sz=$(stat -Lc %s "$f" 2>/dev/null || wc -c < "$f" | tr -d ' ')
             if [ $n -ge 200 ]; then
                 printf '%s\t%s\tcount\n' "${f##*/}" "$sz" >> $X/saver.tmp/.skipped; continue
             fi

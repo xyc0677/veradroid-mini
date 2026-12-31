@@ -52,6 +52,37 @@ service bootanim /system/bin/true
 RC
 }
 
+# 三合一媒体服务 vdmedia（tools/vdmedia）：播放（media.player）、解析（media.extractor）、解码（media.codec）、相机应答（media.camera）
+# 都在一个进程里，由 init 随 zygote 一起启动、挂了自动重启。以前：
+#   · 没有 media.camera：应用一问“有几个相机”就永远卡住（CameraBase 每 0.5 秒重试、不放弃；WPS 的扫码页，#746 那份诊断）。
+#   · 低内存机型只有 mediaserver、没有解析和解码服务：每次播放先等 5 秒，然后 mediaserver 空指针崩溃（setDataSource_pre 不判空）。
+#     mediaextractor 自带的 seccomp 沙箱在 3.0 / 4.1 内核和 KS3（6.6）上一干活就被杀，补起来也没用。
+#   · 开机完成后才启动：开机头半分钟里打开的应用、无线充电提示音（system_server 自己）照样卡在等 media.player。
+# 一个进程约 6.5 MB，原来四个分开约 10 MB。MEDIA_SVC=split 退回原来分开的做法，off 全不要。
+media_one_ok() {
+    case "${MEDIA_SVC:-auto}" in off|0|split) return 1 ;; esac
+    [ -f "$VD/bin/vdmedia" ] || return 1
+    for _mo in mediaplayerservice mediaextractorservice resourcemanagerservice cameraservice stagefright_omx; do
+        [ -f "$R/system/lib/lib$_mo.so" ] || return 1     # 旧镜像里缺库：起不来，走原来的做法
+    done
+}
+media_rc_block() {
+    media_one_ok || return 0
+    _mb=$SYS/data/vd-bin
+    [ ! -L "$_mb" ] && mkdir -p "$_mb" 2>/dev/null && chmod 755 "$_mb" || return 0
+    cmp -s "$VD/bin/vdmedia" "$_mb/vdmedia" 2>/dev/null \
+        || { cp -f "$VD/bin/vdmedia" "$_mb/vdmedia.new" 2>/dev/null && mv -f "$_mb/vdmedia.new" "$_mb/vdmedia"; } \
+        || { rm -f "$_mb/vdmedia.new"; return 0; }
+    chmod 755 "$_mb/vdmedia"
+    cat <<'RC'
+
+service vdmedia /data/vd-bin/vdmedia
+    class main
+    user media
+    group audio camera inet net_bt net_bt_admin net_bw_acct drmrpc mediadrm
+RC
+}
+
 slim_prop_block() {
     echo "ro.zygote.disable_gl_preload=true"
     for k in rtt mediaproj serial samplingprof networktime otadexopt atlas; do echo "config.disable_$k=true"; done
@@ -116,14 +147,14 @@ slim_apply() {
     if [ "${SLIM:-1}" = 1 ]; then
         # 用 slim 产品编出来的镜像（ro.vd.slim=1）自带这两处，不用再加；非 slim 镜像（如 pw6 SquashFS）仍需写入 build.prop + init.kindle.rc
         if grep -q '^ro.vd.slim=1' "$R/system/build.prop"; then
-            : | slim_block_set "$R/init.kindle.rc"; : | slim_block_set "$R/system/build.prop"
+            media_rc_block | slim_block_set "$R/init.kindle.rc"; : | slim_block_set "$R/system/build.prop"
         else
-            slim_rc_block | slim_block_set "$R/init.kindle.rc" && t "slim: init.kindle.rc updated (media helpers + bootanim off)"
+            { slim_rc_block; media_rc_block; } | slim_block_set "$R/init.kindle.rc" && t "slim: init.kindle.rc updated (media helpers + bootanim off)"
             slim_prop_block | slim_block_set "$R/system/build.prop" && t "slim: build.prop updated ($(slim_prop_block | wc -l | tr -d ' ') props)"
         fi
         [ "$_sa_sqsh" = 1 ] || slim_prune
     else
-        : | slim_block_set "$R/init.kindle.rc" && t "slim: off, init.kindle.rc restored"
+        media_rc_block | slim_block_set "$R/init.kindle.rc" && t "slim: off, init.kindle.rc restored"
         : | slim_block_set "$R/system/build.prop" && t "slim: off, build.prop restored"
         [ "$_sa_sqsh" = 1 ] || slim_unprune
     fi
@@ -152,10 +183,38 @@ slim_seed_profiles() {
     return 0
 }
 
+# vdmedia 没起来时（旧镜像缺库等）退回系统自带的几个服务：至少不会永远卡住
+media_svc() {
+    case "${MEDIA_SVC:-auto}" in off|0) return 0 ;; esac
+    if media_one_ok; then
+        pidof vdmedia >/dev/null 2>&1 && { t "media: vdmedia running"; return 0; }
+        adb_sh 'setprop ctl.stop vdmedia' >/dev/null 2>&1; t "media: vdmedia not running, using the separate services"
+    fi
+    _ms="setprop ctl.start media; setprop ctl.start cameraserver"
+    adb_sh "$_ms" >/dev/null 2>&1 && t "media: started on demand" || true
+}
+
 # Seed pre-compiled offline AOT artifacts (/system/etc/veradroid/aot/<pkg>/{base.odex,base.art,meta.txt})
 # into /data/app/<pkg>-*/oat/arm/ ONLY when both base.apk SHA256 and /system/framework/arm/boot.art SHA256
 # match meta.txt verbatim (zero-breakage: skips silently on mismatch, upgrade, or low free space).
+# sha256：有 vd_sha256c（common.sh，按 大小:时间:inode 缓存）就用它，没有就现算
+slim_sha() { if type vd_sha256c >/dev/null 2>&1; then vd_sha256c "$1"; else sha256sum "$1" 2>/dev/null | awk '{print tolower($1); exit}'; fi; }
+# 开机流程（装完预装应用）和编译流程会同时走到这里：以前两边往同一个临时文件写（子 shell 里 $$ 一样），互相挪走 / 删掉，
+# 两边都“写入失败”，刚装好的微信读书就没有预编译代码，要等云端包下来或自己编译（6 台新装 Mini 的日志里都有）。
+# 现在排队：后到的等前一个写完，再按那时的状态判断要不要写。等 90 秒还没轮到 = 拿锁的已被杀，接管。
 slim_seed_aot() {
+    [ -d "$R/system/etc/veradroid/aot" ] || return 0
+    _sl_lk=${W:-/tmp}/aotseed.lock; _sl_n=0
+    while ! mkdir "$_sl_lk" 2>/dev/null; do
+        [ -d "$_sl_lk" ] || break
+        _sl_n=$((_sl_n + 1)); [ "$_sl_n" -gt 90 ] && break
+        sleep 1
+    done
+    slim_seed_aot_do
+    rmdir "$_sl_lk" 2>/dev/null
+    return 0
+}
+slim_seed_aot_do() {
     _sa_root=$R/system/etc/veradroid/aot
     [ -d "$_sa_root" ] || return 0
     command -v sha256sum >/dev/null 2>&1 || return 0
@@ -165,22 +224,6 @@ slim_seed_aot() {
     for _sa_d in "$_sa_root"/*; do
         [ -d "$_sa_d" ] || continue
         _sa_pkg=${_sa_d##*/}
-        _sa_odex="$_sa_d/base.odex"
-        _sa_art="$_sa_d/base.art"
-        _sa_meta=""
-        if [ -r "$_sa_d/meta.txt" ]; then _sa_meta="$_sa_d/meta.txt"
-        elif [ -r "$_sa_d/meta" ]; then _sa_meta="$_sa_d/meta"
-        else continue
-        fi
-        [ -s "$_sa_odex" ] && [ -s "$_sa_art" ] || continue
-        _sa_want_apk=""; _sa_want_boot=""
-        while IFS='=' read -r _sa_k _sa_v || [ -n "$_sa_k" ]; do
-            case "$_sa_k" in
-                apk_sha256)      _sa_want_apk=$(printf '%s' "$_sa_v" | tr -cd '0-9a-fA-F' | tr 'A-Z' 'a-z') ;;
-                boot_art_sha256) _sa_want_boot=$(printf '%s' "$_sa_v" | tr -cd '0-9a-fA-F' | tr 'A-Z' 'a-z') ;;
-            esac
-        done < "$_sa_meta"
-        [ -n "$_sa_want_apk" ] && [ -n "$_sa_want_boot" ] || continue
         # Locate active installed app dir ($SYS/data/app/<pkg>-*)
         _sa_app=""
         if type app_dir >/dev/null 2>&1; then
@@ -193,23 +236,56 @@ slim_seed_aot() {
             done
         fi
         [ -n "$_sa_app" ] || continue
-        # Offline AOT base.odex encodes --dex-location=/data/app/<pkg>-1/base.apk; skip non-1 install dirs
-        case "$_sa_app" in
-            *-1) ;;
-            *) t "slim: skip pre-AOT $_sa_pkg (install dir ${_sa_app##*/} != -1)"; continue ;;
-        esac
         _sa_oat="$_sa_app/oat/arm"
-        _sa_src_sz=$(wc -c < "$_sa_odex" 2>/dev/null | tr -d ' ')
         _sa_cur_sz=0
-        [ -f "$_sa_oat/base.odex" ] && _sa_cur_sz=$(wc -c < "$_sa_oat/base.odex" 2>/dev/null | tr -d ' ')
+        [ -f "$_sa_oat/base.odex" ] && _sa_cur_sz=$(stat -Lc %s "$_sa_oat/base.odex" 2>/dev/null || wc -c < "$_sa_oat/base.odex" 2>/dev/null | tr -d ' ')
         _sa_cur_flt=""
         if [ -f "$_sa_oat/base.odex" ]; then
             _sa_cur_flt=$(dd if="$_sa_oat/base.odex" bs=4096 count=4 2>/dev/null | tr '\0' '\n' 2>/dev/null | sed -n '/^compiler-filter$/{n;p;q;}')
         fi
         case "$_sa_cur_flt" in
-            # 全量编译（speed / everything，云端全量包不带 app image）：已经比镜像里的种子更好，不能被种子盖回去
+            # 全量编译（speed / everything，云端全量包不带 app image）：已经比镜像里的种子更好，不能被种子盖回去，也不再刷 -2 skip 日志
             speed|everything) [ "${_sa_cur_sz:-0}" -ge 31457280 ] 2>/dev/null && continue ;;
         esac
+        # Offline AOT base.odex encodes --dex-location=/data/app/<pkg>-N/base.apk:
+        # -1 uses $_sa_d, -2 uses $_sa_d/d2 if present (otherwise cloud aot_fetch_pkg / mini-update handles -2).
+        _sa_src=""
+        case "$_sa_app" in
+            *-1) _sa_src="$_sa_d" ;;
+            *-2)
+                if [ -d "$_sa_d/d2" ] && [ -s "$_sa_d/d2/base.odex" ] && [ -s "$_sa_d/d2/base.art" ]; then
+                    _sa_src="$_sa_d/d2"
+                else
+                    case "$_sa_cur_flt" in
+                        speed-profile|space) [ -s "$_sa_oat/base.art" ] && continue ;;
+                    esac
+                    t "slim: skip pre-AOT $_sa_pkg (install dir ${_sa_app##*/} has no offline -2 seed; cloud AOT will handle -2)"
+                    continue
+                fi ;;
+            *)
+                case "$_sa_cur_flt" in
+                    speed-profile|space) [ -s "$_sa_oat/base.art" ] && continue ;;
+                esac
+                t "slim: skip pre-AOT $_sa_pkg (install dir ${_sa_app##*/} != -1/-2)"
+                continue ;;
+        esac
+        _sa_odex="$_sa_src/base.odex"
+        _sa_art="$_sa_src/base.art"
+        _sa_meta=""
+        if [ -r "$_sa_src/meta.txt" ]; then _sa_meta="$_sa_src/meta.txt"
+        elif [ -r "$_sa_src/meta" ]; then _sa_meta="$_sa_src/meta"
+        else continue
+        fi
+        [ -s "$_sa_odex" ] && [ -s "$_sa_art" ] || continue
+        _sa_want_apk=""; _sa_want_boot=""
+        while IFS='=' read -r _sa_k _sa_v || [ -n "$_sa_k" ]; do
+            case "$_sa_k" in
+                apk_sha256)      _sa_want_apk=$(printf '%s' "$_sa_v" | tr -cd '0-9a-fA-F' | tr 'A-Z' 'a-z') ;;
+                boot_art_sha256) _sa_want_boot=$(printf '%s' "$_sa_v" | tr -cd '0-9a-fA-F' | tr 'A-Z' 'a-z') ;;
+            esac
+        done < "$_sa_meta"
+        [ -n "$_sa_want_apk" ] && [ -n "$_sa_want_boot" ] || continue
+        _sa_src_sz=$(stat -Lc %s "$_sa_odex" 2>/dev/null || wc -c < "$_sa_odex" 2>/dev/null | tr -d ' ')
         case "$_sa_cur_flt" in
             speed-profile|speed|everything|space)
                 if [ "${_sa_cur_sz:-0}" -ge "${_sa_src_sz:-1}" ] 2>/dev/null && [ -s "$_sa_oat/base.art" ]; then
@@ -218,20 +294,20 @@ slim_seed_aot() {
         esac
         # Verify boot.art SHA256 (cached across packages)
         if [ -z "$_sa_boot_sha" ]; then
-            _sa_boot_sha=$(sha256sum "$_sa_boot" 2>/dev/null | awk '{print tolower($1); exit}')
+            _sa_boot_sha=$(slim_sha "$_sa_boot")
         fi
         if [ "$_sa_boot_sha" != "$_sa_want_boot" ]; then
             t "slim: skip pre-AOT $_sa_pkg (boot.art sha mismatch)"
             continue
         fi
         # Verify installed base.apk SHA256
-        _sa_apk_sha=$(sha256sum "$_sa_app/base.apk" 2>/dev/null | awk '{print tolower($1); exit}')
+        _sa_apk_sha=$(slim_sha "$_sa_app/base.apk")
         if [ "$_sa_apk_sha" != "$_sa_want_apk" ]; then
             t "slim: skip pre-AOT $_sa_pkg (base.apk sha mismatch)"
             continue
         fi
         # Check free space on $SYS/data (need odex + art + 16 MB headroom)
-        _sa_art_sz=$(wc -c < "$_sa_art" 2>/dev/null | tr -d ' ')
+        _sa_art_sz=$(stat -Lc %s "$_sa_art" 2>/dev/null || wc -c < "$_sa_art" 2>/dev/null | tr -d ' ')
         _sa_need_kb=$(( (${_sa_src_sz:-0} + ${_sa_art_sz:-0}) / 1024 + 16384 ))
         _sa_free_kb=$(df -k "$SYS/data" 2>/dev/null | awk 'NR>1{a=$4} END{print a+0}')
         if [ "${_sa_free_kb:-0}" -lt "$_sa_need_kb" ] 2>/dev/null; then
@@ -243,12 +319,12 @@ slim_seed_aot() {
         mkdir -p "$_sa_oat" 2>/dev/null || continue
         chmod 755 "$_sa_app/oat" "$_sa_oat" 2>/dev/null || true
         chown 1000:1000 "$_sa_app/oat" "$_sa_oat" 2>/dev/null || true
-        if cp -f "$_sa_odex" "$_sa_oat/base.odex.tmp.$$" 2>/dev/null \
-            && cp -f "$_sa_art" "$_sa_oat/base.art.tmp.$$" 2>/dev/null \
-            && chmod 644 "$_sa_oat/base.odex.tmp.$$" "$_sa_oat/base.art.tmp.$$" 2>/dev/null \
-            && { chown 1000:1000 "$_sa_oat/base.odex.tmp.$$" "$_sa_oat/base.art.tmp.$$" 2>/dev/null || true; } \
-            && mv -f "$_sa_oat/base.odex.tmp.$$" "$_sa_oat/base.odex" 2>/dev/null \
-            && mv -f "$_sa_oat/base.art.tmp.$$" "$_sa_oat/base.art" 2>/dev/null; then
+        if cp -f "$_sa_odex" "$_sa_oat/base.odex.tmp.s$$" 2>/dev/null \
+            && cp -f "$_sa_art" "$_sa_oat/base.art.tmp.s$$" 2>/dev/null \
+            && chmod 644 "$_sa_oat/base.odex.tmp.s$$" "$_sa_oat/base.art.tmp.s$$" 2>/dev/null \
+            && { chown 1000:1000 "$_sa_oat/base.odex.tmp.s$$" "$_sa_oat/base.art.tmp.s$$" 2>/dev/null || true; } \
+            && mv -f "$_sa_oat/base.odex.tmp.s$$" "$_sa_oat/base.odex" 2>/dev/null \
+            && mv -f "$_sa_oat/base.art.tmp.s$$" "$_sa_oat/base.art" 2>/dev/null; then
             # Clear any queued/stale compile state so compile.sh never recompiles seeded AOT
             [ -n "${W:-}" ] && {
                 [ -f "$W/compile.queue" ] && sed -i "/^$_sa_pkg\( \|\$\)/d" "$W/compile.queue" 2>/dev/null || true
@@ -256,7 +332,7 @@ slim_seed_aot() {
             }
             t "slim: seeded pre-AOT $_sa_pkg (odex=${_sa_src_sz}B art=${_sa_art_sz}B)"
         else
-            rm -f "$_sa_oat/base.odex.tmp.$$" "$_sa_oat/base.art.tmp.$$" 2>/dev/null || true
+            rm -f "$_sa_oat/base.odex.tmp.s$$" "$_sa_oat/base.art.tmp.s$$" 2>/dev/null || true
             t "slim: pre-AOT seed failed for $_sa_pkg (cleaned)"
         fi
     done
@@ -270,7 +346,7 @@ slim_bootart_guard() {
     _bg_boot=$R/system/framework/arm/boot.art
     [ -r "$_bg_boot" ] || return 0
     command -v sha256sum >/dev/null 2>&1 || return 0
-    _bg_sha=$(sha256sum "$_bg_boot" 2>/dev/null | awk '{print tolower($1); exit}')
+    _bg_sha=$(slim_sha "$_bg_boot")
     [ -n "$_bg_sha" ] || return 0
     _bg_mark=$SYS/data/.vd-bootart-sha
     _bg_old=""
@@ -293,7 +369,16 @@ slim_after_boot() {
     if [ "$_sl" = 1 ]; then
         # MediaProvider is already removed in Mini SquashFS; only disable MediaScannerReceiver if present
         # so pm never fails and re-runs on every boot. Also disable idle background scan/captive-portal wakeups.
-        adb_sh 'if pm path com.android.providers.media >/dev/null 2>&1; then pm disable com.android.providers.media/com.android.providers.media.MediaScannerReceiver >/dev/null 2>&1; fi; for _p in com.android.printspooler com.android.managedprovisioning com.android.sharedstoragebackup com.android.dreams.basic com.android.wallpaper.livepicker; do pm path "$_p" >/dev/null 2>&1 && pm disable-user --user 0 "$_p" >/dev/null 2>&1; done; settings put global captive_portal_detection_enabled 0; settings put global ble_scan_always_enabled 0; settings put secure location_providers_allowed ""' >/dev/null 2>&1 || return 1
+        # 一次 Java 做完（afterboot.sh ab_batch）；没装的包先按 packages.list 去掉
+        {
+            pkg_installed com.android.providers.media && echo 'pm disable com.android.providers.media/com.android.providers.media.MediaScannerReceiver'
+            for _p in com.android.printspooler com.android.managedprovisioning com.android.sharedstoragebackup com.android.dreams.basic com.android.wallpaper.livepicker; do
+                pkg_installed "$_p" && echo "pm disable-user --user 0 $_p"
+            done
+            echo 'settings put global captive_portal_detection_enabled 0'
+            echo 'settings put global ble_scan_always_enabled 0'
+            grep -qs 'name="install_non_market_apps" value="1"' "$SYS/data/system/users/0/settings_secure.xml" || echo 'settings put secure install_non_market_apps 1'
+        } | ab_batch >/dev/null || return 1
         t "slim: boot media scan + background wakeup probes disabled"
     else
         adb_sh 'if pm path com.android.providers.media >/dev/null 2>&1; then pm enable com.android.providers.media/com.android.providers.media.MediaScannerReceiver >/dev/null 2>&1; fi; settings put global captive_portal_detection_enabled 1' >/dev/null 2>&1 || return 1
@@ -319,6 +404,34 @@ su_hide() {
         [ -f "$su_x/vdsu" ] && [ ! -e "$su_x/su" ] && mv "$su_x/vdsu" "$su_x/su" && t "su: HIDE_SU=0, system/xbin/su put back"
     fi
     return 0
+}
+
+# 安装包里全部 dex（classes*.dex，按文件名排序）连起来的 sha256。同一个版本从不同渠道下载，安装包只差渠道标记，整个文件的 sha256
+# 不同、程序是一样的（Mini 上微信读书 2.1.2 三台机器因此认不出、一直自己编）。编好的代码只跟 dex 有关，ART 装载时还会再核对 dex 的校验。
+# 67 MB 的 dex 要十几秒，按安装包的 sha256 记在 $SYS/data/.vd-dexsha（一行：包 apk dex），一个安装包只算一次。
+aot_dex_sha() { # pkg base.apk 它的sha256
+    ads_c="$SYS/data/.vd-dexsha"
+    ads_d=$(awk -v p="$1" -v a="$3" '$1 == p && $2 == a { print $3; exit }' "$ads_c" 2>/dev/null)
+    [ "${#ads_d}" = 64 ] && { echo "$ads_d"; return 0; }
+    ads_n=$(unzip -l "$2" 'classes*.dex' 2>/dev/null | awk '{print $NF}' | grep '^classes[0-9]*\.dex$' | LC_ALL=C sort)
+    [ -n "$ads_n" ] || return 1
+    rm -f "$ads_c.bad"
+    ads_d=$(for ads_f in $ads_n; do unzip -p "$2" "$ads_f" 2>/dev/null || : > "$ads_c.bad"; done | sha256sum 2>/dev/null | cut -d' ' -f1)
+    [ -f "$ads_c.bad" ] && { rm -f "$ads_c.bad"; return 1; }      # 没读全：这次不算，也不记
+    [ "${#ads_d}" = 64 ] || return 1
+    { grep -v "^$1 " "$ads_c" 2>/dev/null; echo "$1 $3 $ads_d"; } > "$ads_c.tmp" 2>/dev/null && mv -f "$ads_c.tmp" "$ads_c" 2>/dev/null
+    echo "$ads_d"
+}
+# 索引里和这份 dex 一样的那个版本的 apk_sha256（索引是一行一个字段的 JSON）
+aot_dex_twin() { # pkg dex 索引
+    awk -v p="$1" -v d="$2" '
+        function sv(s) { sub(/^[^:]*:[[:space:]]*"/, "", s); sub(/".*$/, "", s); return s }
+        /\{/ { ep = ""; ea = ""; ed = "" }
+        /"pkg"/        { ep = sv($0) }
+        /"apk_sha256"/ { ea = tolower(sv($0)) }
+        /"dex_sha256"/ { ed = tolower(sv($0)) }
+        /\}/ { if (ep == p && ed == d && ea != "") { print ea; exit } ep = ""; ea = ""; ed = "" }
+    ' "$3" 2>/dev/null
 }
 
 # Server-side offline AOT fetcher for store apps (WeRead 1.9.7/2.1.2, Fanqie, Duokan, etc., 0s local dex2oat).
@@ -364,8 +477,8 @@ aot_fetch_pkg() { # pkg
         esac
     fi
 
-    _af_boot_sha=$(sha256sum "$_af_boot" 2>/dev/null | awk '{print tolower($1); exit}')
-    _af_apk_sha=$(sha256sum "$_af_app/base.apk" 2>/dev/null | awk '{print tolower($1); exit}')
+    _af_boot_sha=$(slim_sha "$_af_boot")
+    _af_apk_sha=$(slim_sha "$_af_app/base.apk")
     [ -n "$_af_boot_sha" ] && [ -n "$_af_apk_sha" ] || return 1
 
     _af_miss="$W/aot.miss.$_af_pkg"
@@ -416,6 +529,19 @@ aot_fetch_pkg() { # pkg
         fi
     fi
 
+    # 整个文件的 sha256 不在索引里：再比程序内容，一样就当成索引里那个版本（只对索引里有、登记了 dex 的包算）
+    _af_key="${_af_apk_sha}:${_af_boot_sha}"
+    if ! grep -qi "$_af_apk_sha" "$_af_idx" 2>/dev/null && grep -q '"dex_sha256"' "$_af_idx" 2>/dev/null && grep -q "\"$_af_pkg\"" "$_af_idx" 2>/dev/null; then
+        _af_dex=$(aot_dex_sha "$_af_pkg" "$_af_app/base.apk" "$_af_apk_sha")
+        _af_twin=; [ -n "$_af_dex" ] && _af_twin=$(aot_dex_twin "$_af_pkg" "$_af_dex" "$_af_idx")
+        if [ "${#_af_twin}" = 64 ]; then
+            t "aot: $_af_pkg base.apk $(echo "$_af_apk_sha" | cut -c1-8) has the same dex as $(echo "$_af_twin" | cut -c1-8) in the index, using its AOT"
+            _af_apk_sha=$_af_twin
+        else
+            t "aot: $_af_pkg base.apk $(echo "$_af_apk_sha" | cut -c1-8) dex $(echo "${_af_dex:-none}" | cut -c1-8) is not in the index, fallback local dex2oat"
+        fi
+    fi
+
     _af_row=$(awk -v p="$_af_pkg" -v a="$_af_apk_sha" -v b="$_af_boot_sha" '
         function sv(s, k) {
             if (match(s, "\"" k "\"[[:space:]]*:[[:space:]]*\"[^\"]*\"")) {
@@ -458,7 +584,7 @@ aot_fetch_pkg() { # pkg
     ' "$_af_idx" 2>/dev/null)
 
     if [ -z "$_af_row" ]; then
-        printf '%s:%s\n' "$_af_apk_sha" "$_af_boot_sha" > "$_af_miss" 2>/dev/null || true
+        printf '%s\n' "$_af_key" > "$_af_miss" 2>/dev/null || true
         return 1
     fi
 

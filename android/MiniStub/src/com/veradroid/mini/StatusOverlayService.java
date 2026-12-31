@@ -7,17 +7,14 @@ import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
-import android.graphics.Color;
 import android.graphics.PixelFormat;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 import android.util.DisplayMetrics;
-import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
 import android.view.WindowManager;
-import android.widget.TextView;
 import java.text.SimpleDateFormat;
 import java.util.Date;
 import java.util.List;
@@ -29,7 +26,8 @@ import java.util.Map;
  * 设置 CLOCK_OVERLAY=1（面板“更多设置”里的“时间电量”）才开。
  * 省电：不轮询。只在系统每分钟一次的 TIME_TICK（以及改时间 / 时区）时更新一次文字，文字没变就不动，
  * 显示桥只收到这一小块的变化；窗口不可触摸、不抢焦点，点击都落到下面的应用上。
- * 只在单应用（默认微信读书）在最前面时显示；面板打开时由面板叫它先藏起来，关掉后再显示。
+ * 只在阅读页显示（#719：书架、书城上不要）：最前面是哪个界面由 ReaderWatch 告诉（{@link #onPage}），它本来就为点屏翻页看着；
+ * 认不出阅读页的应用（单应用换成了别的）在最前面时照旧一直显示。面板打开时由面板叫它先藏起来，关掉后再显示。
  */
 public class StatusOverlayService extends Service {
     static final String ACTION_SHOW = "com.veradroid.mini.overlay.SHOW";
@@ -40,12 +38,20 @@ public class StatusOverlayService extends Service {
     private long forceUntil = 0L;
 
     private WindowManager wm;
-    private TextView view;
+    private StatusClockView view;
     private boolean added = false;
     private boolean hiddenByPanel = false;
-    private String lastText = "";
     private int lastVis = -1;
     private boolean receiverOn = false;
+    /** 最前面的界面（ReaderPage 的值）；ReaderWatch 还没看过时按“不认识”。 */
+    private static volatile int page = ReaderPage.UNKNOWN;
+    private static StatusOverlayService self;    // 只在主线程上用
+
+    /** ReaderWatch 在主线程上调：最前面的界面变了，马上显示 / 藏起来，不等下一分钟。 */
+    static void onPage(int p) {
+        page = p;
+        if (self != null) self.update();
+    }
 
     // 自己按整分钟再走一次：Android 冻着（空闲冻结 / 屏保）时错过的 TIME_TICK 不会补发，解冻后要等到下一个整分钟才更新，
     // 用户看到的时间比面板上慢一分钟（群 #391～#393 KPW3）。Handler 的到点时间在冻结期间照样过去，一解冻马上就跑
@@ -81,6 +87,22 @@ public class StatusOverlayService extends Service {
         return "tr";
     }
 
+    /** 从角上往里挪几档（设置 CLOCK_INSET 0..3，#435：往里挪一点正好落在微信读书搜索框的位置，就不用顶部留白了） */
+    static int inset() {
+        try {
+            String v = KfbBridge.readSettings().get("CLOCK_INSET");
+            int n = v == null ? 0 : Integer.parseInt(v.trim());
+            return n >= 0 && n <= 3 ? n : 0;
+        } catch (Throwable ignored) {
+            return 0;
+        }
+    }
+
+    /** 离屏幕边的距离（像素）：base 是贴角时的距离，每一档往里 step。纯函数，JVM 可测。 */
+    static int offset(int base, int step, int inset) {
+        return base + step * Math.max(0, Math.min(3, inset));
+    }
+
     static int gravityFor(String p) {
         int v = p.startsWith("b") ? Gravity.BOTTOM : Gravity.TOP;
         int h = p.endsWith("l") ? Gravity.LEFT : Gravity.RIGHT;
@@ -88,17 +110,22 @@ public class StatusOverlayService extends Service {
     }
 
     private String curPos = "tr";
+    private int curInset, baseX, baseY, stepX, stepY;
 
     /** 位置改了：把已经加上的窗口挪过去 */
     private void applyPos() {
         if (!added || view == null || wm == null) return;
         String p = pos();
-        if (p.equals(curPos)) return;
+        int in = inset();
+        if (p.equals(curPos) && in == curInset) return;
         try {
             WindowManager.LayoutParams lp = (WindowManager.LayoutParams) view.getLayoutParams();
             lp.gravity = gravityFor(p);
+            lp.x = offset(baseX, stepX, in);
+            lp.y = offset(baseY, stepY, in);
             wm.updateViewLayout(view, lp);
             curPos = p;
+            curInset = in;
         } catch (Throwable ignored) {
         }
     }
@@ -161,6 +188,7 @@ public class StatusOverlayService extends Service {
     @Override
     public void onDestroy() {
         minuteHandler.removeCallbacks(minuteTick);
+        if (self == this) self = null;
         if (receiverOn) {
             try {
                 unregisterReceiver(tick);
@@ -185,16 +213,7 @@ public class StatusOverlayService extends Service {
             DisplayMetrics dm = getResources().getDisplayMetrics();
             int sw = Math.min(dm.widthPixels, dm.heightPixels);
             float px = Math.max(16f, sw / 40f);
-            view = new TextView(this);
-            view.setTextSize(TypedValue.COMPLEX_UNIT_PX, px);
-            view.setTextColor(Color.BLACK);
-            // 底色透明（话题 #66：白底块盖在书页角上很显眼）；黑字外加一圈白色光晕，压在正文上也看得清
-            view.setBackgroundColor(Color.TRANSPARENT);
-            view.setShadowLayer(Math.max(3f, px / 5f), 0f, 0f, Color.WHITE);
-            view.setIncludeFontPadding(false);
-            int pad = Math.round(px / 4f);
-            view.setPadding(pad * 2, pad, pad * 2, pad);
-            view.setSingleLine(true);
+            view = new StatusClockView(this, px);
             WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
                     WindowManager.LayoutParams.WRAP_CONTENT,
                     WindowManager.LayoutParams.WRAP_CONTENT,
@@ -204,14 +223,18 @@ public class StatusOverlayService extends Service {
                             | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
                     PixelFormat.TRANSLUCENT);
             lp.gravity = gravityFor(pos());
-            lp.x = Math.round(px / 2f);
-            lp.y = Math.round(px / 4f);
+            baseX = Math.round(px / 2f); baseY = Math.round(px / 4f);
+            stepX = Math.round(px * 1.5f); stepY = Math.round(px * 0.9f);    // 每一档往里约一个半字宽、不到一个字高
+            curInset = inset();
+            lp.x = offset(baseX, stepX, curInset);
+            lp.y = offset(baseY, stepY, curInset);
             curPos = pos();
             lp.setTitle("MiniClock");
             view.setVisibility(View.GONE);
             lastVis = View.GONE;
             wm.addView(view, lp);
             added = true;
+            self = this;
         } catch (Throwable t) {
             added = false;
             return false;
@@ -250,14 +273,10 @@ public class StatusOverlayService extends Service {
             return;
         }
         applyPos();
-        boolean show = !hiddenByPanel && singleAppOnTop();
+        boolean show = !hiddenByPanel && page != ReaderPage.OTHER && singleAppOnTop();
         int vis = show ? View.VISIBLE : View.GONE;
         if (show) {
-            String text = buildText();
-            if (!text.equals(lastText)) {
-                view.setText(text);
-                lastText = text;
-            }
+            refresh();
         }
         if (vis != lastVis) {
             view.setVisibility(vis);
@@ -265,7 +284,18 @@ public class StatusOverlayService extends Service {
         }
     }
 
-    private String buildText() {
+    /** Wi-Fi 连着没有：Android 的网络跟着 Kindle 的 Wi-Fi 走（宿主断了它也断）。问不到就不画图标。 */
+    private int wifiState() {
+        try {
+            android.net.ConnectivityManager cm = (android.net.ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
+            android.net.NetworkInfo n = cm.getActiveNetworkInfo();
+            return n != null && n.isConnected() ? StatusClockView.WIFI_ON : StatusClockView.WIFI_OFF;
+        } catch (Throwable ignored) {
+            return StatusClockView.WIFI_NONE;
+        }
+    }
+
+    private void refresh() {
         // 12 / 24 小时制跟系统（宿主按 TIME_12_24 设好，auto = 跟 Kindle）
         boolean h24 = true;
         try {
@@ -282,7 +312,6 @@ public class StatusOverlayService extends Service {
             chg = "1".equals(st.get("charging"));
         } catch (Throwable ignored) {
         }
-        if (bat < 0 || bat > 100) return time;
-        return time + "  " + bat + "%" + (chg ? "+" : "");
+        view.set(time, bat, chg, wifiState());
     }
 }

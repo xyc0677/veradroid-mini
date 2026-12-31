@@ -158,7 +158,7 @@ final class ReadStats {
             sb.append(labels[i]).append("  ");
             int bars = max > 0 ? (int) Math.round(secs[i] * 10.0 / max) : 0;
             if (secs[i] > 0 && bars == 0) bars = 1;
-            for (int k = 0; k < bars; k++) sb.append('■');
+            for (int k = 0; k < bars; k++) sb.append('—');
             sb.append(bars > 0 ? " " : "").append(dur(secs[i])).append('\n');
         }
         // 近 4 周（每周从周一起）

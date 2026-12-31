@@ -15,6 +15,21 @@ VD=${VD:-/mnt/base-us/veradroid-mini}
 W=/dev/shm/veradroid-mini
 X=$W/kfb
 SYS=/mnt/base-us/system/veradroid-mini
+# poke 推后再做（翻页卡顿 #614，12-25）：触摸程序在“离上次续期满 20 秒后的第一次点按”抬手时起这个脚本——正常阅读（几十秒
+# 翻一页）时就是每次翻页的那一下，连着快翻时 20 秒内不会再起。以前脚本当场读配置、touch、lipc-set-prop，没关 Wi-Fi 省电时还要
+# 读一遍 network.sh：四五个进程正好和应用出下一页、显示桥刷屏抢 CPU（单核机型最明显：“停一会儿再翻页会卡、连着翻不卡”）。
+# 现在只当场记下“刚摸过”（改 $W/lastinput 的时间，不起进程；看门狗的 touch_quiet 靠它让路），其余等 POKE_DELAY_MS（默认 1500）
+# 毫秒、这一页出完再做：给 powerd 续期、关 Wi-Fi 省电都不差这一秒半。POKE_DELAY_MS=0 = 和以前一样当场做；最多 5000。
+if [ "$1" = poke ]; then
+    [ -f "$X/ctl/sleep" ] || [ -f "$W/saver_frozen" ] && exit 0
+    true 2>/dev/null > "$W/lastinput" || :   # 最近一次触摸（后台预编译、Wi-Fi 省电、看门狗让路都只看它的修改时间）。不用 “:”：它重定向失败会让整个脚本退出
+    [ -f "$SYS/settings.conf" ] && . "$SYS/settings.conf"
+    case "${POKE_DELAY_MS:-1500}" in
+        0|*[!0-9]*) ;;
+        *) _pd=${POKE_DELAY_MS:-1500}; [ "$_pd" -gt 5000 ] && _pd=5000
+           usleep "${_pd}000" 2>/dev/null || sleep $(( (_pd + 999) / 1000 )) ;;
+    esac
+fi
 # 日志在内存盘里：不记 poke（每次触摸一条），超过 64 KB 就截掉前一半
 AL=/dev/shm/veradroid-mini-actions.log
 if [ "$1" != poke ]; then
@@ -23,8 +38,32 @@ if [ "$1" != poke ]; then
 fi
 [ -f "$VD/boot/mini-config.conf" ] && . "$VD/boot/mini-config.conf"
 [ -f "$SYS/settings.conf" ] && . "$SYS/settings.conf"
-# 给宿主的命令（FIFO，宿主没在听也不会卡住这个脚本）
-send() { _p=$(cat $W/cmd.pid 2>/dev/null); [ -n "$_p" ] && kill -0 "$_p" 2>/dev/null || return 0; _k=$(cat $W/cmd.tok 2>/dev/null); ( [ -n "$_k" ] && printf '\n%s %s\n' "$_k" "$1" || echo "$1" ) > $X/ctl/cmd & }   # 没人监听就不发，否则每个手势留下一个永远阻塞的进程。stop / restart 要带宿主的密钥（cmd.sh 的门，审计 r108 #3）；开头的换行把应用留在 FIFO 里的半行截断
+# 给宿主的命令（FIFO，宿主没在听也不会卡住这个脚本；加 3 秒超时看守防止读端挂起/满缓冲泄漏阻塞进程）
+# 没人监听就不发，否则每个手势留下一个永远阻塞的进程。stop / restart 要带宿主的密钥（cmd.sh 的门，审计 r108 #3）；开头的换行把
+# 应用留在 FIFO 里的半行截断。
+# 从 Kindle 回来（解冻）时命令监听要换一个新的：旧的被结束到新的把自己的 pid、密钥写好之间有一两秒，以前这期间做的手势直接丢掉
+# ——老机型上回来后第一次下拉总是没反应（走查 0.4.121，kv-5136 5 次里 5 次）。这段时间（$W/thawing 在，或 start_helpers 留的
+# $W/cmd.handoff 在）改成在后台等新监听起来（最多 3 秒）再发。
+send_now() { _k=; [ -r "$W/cmd.tok" ] && read -r _k < "$W/cmd.tok" 2>/dev/null; ( [ -n "$_k" ] && printf '\n%s %s\n' "$_k" "$1" || echo "$1" ) > $X/ctl/cmd & _sp=$!; ( sleep 3; kill "$_sp" 2>/dev/null ) </dev/null >/dev/null 2>&1 & }
+send_handoff() { # 0 = 监听正在交接（记号在、而且是 5 秒以内写的）
+    [ -f "$W/cmd.handoff" ] || return 1
+    _ht=; read -r _ht < "$W/cmd.handoff" 2>/dev/null; _hn=; read -r _hn _ < /proc/uptime 2>/dev/null; _hn=${_hn%%.*}
+    case "$_ht$_hn" in ''|*[!0-9]*) return 1 ;; esac
+    [ $((_hn - _ht)) -ge 0 ] && [ $((_hn - _ht)) -lt 5 ]
+}
+send_alive() { _p=; [ -r "$W/cmd.pid" ] && read -r _p < "$W/cmd.pid" 2>/dev/null; [ -n "$_p" ] && kill -0 "$_p" 2>/dev/null; }
+send() {
+    [ -p "$X/ctl/cmd" ] || return 0
+    if send_alive && ! send_handoff; then send_now "$1"; return 0; fi
+    [ -d "$W/thawing" ] || send_handoff || return 0
+    ( _sw=0
+      while [ "$_sw" -lt 30 ]; do
+          usleep 100000 2>/dev/null || sleep 1
+          _sw=$((_sw + 1))
+          if send_alive && ! send_handoff; then send_now "$1"; exit 0; fi
+      done ) </dev/null >/dev/null 2>&1 &
+    return 0
+}
 # ---- 手势提示（docs/gesture-hint.md）：宿主自己让显示桥画一个“方块”小牌子（图标 + 粗体中文 + 英文小字），Android 卡住也看得到 ----
 # GESTURE_HINT=all（默认：每个手势都提示）| stuck（只在 Android 没有响应时提示）| off
 # POS = 牌子贴着哪条边 / 哪个角（t b l r tl tr bl br，逻辑画面的方向，旋转由显示桥处理），由下面的分派设置
@@ -51,12 +90,24 @@ watch_ctl() {   # watch_ctl <ctl 里的文件名>
     [ "${GESTURE_HINT:-all}" = off ] && return 0
     ( sleep 2; [ -e $X/ctl/$1 ] && { echo "[$(date +%T)] no response: $1" >> $AL; badge 3000 "$POS" stuck "NO RESPONSE|没有响应|$(escape_text)"; } ) </dev/null >/dev/null 2>&1 &
 }
+# 还在开机时（开机画面），手势回 Kindle 要 20 秒内做两次：第一次只在开机画面上写“再做一次”。手压着、保护壳压着、屏上有水时
+# 左下角长按会误触发，安卓刚起来几秒就被停掉，看着像“怎么都启动不了”（PW2 用户日志：启动后 4 秒收到回 Kindle）
+boot_exit_ok() {
+    [ -f $W/booted ] || [ -f $X/ctl/booted ] || [ ! -f $W/splash.on ] && return 0
+    _bn=; read -r _bn _ < /proc/uptime 2>/dev/null; _bn=${_bn%%.*}; _bl=; [ -f $W/exit.ask ] && read -r _bl < $W/exit.ask 2>/dev/null
+    [ -n "$_bn" ] || return 0      # 读不到时间：不拦，一定要能退出
+    case "$_bn$_bl" in *[!0-9]*) return 0 ;; esac
+    if [ -n "$_bl" ] && [ $((_bn - _bl)) -ge 0 ] && [ $((_bn - _bl)) -le 20 ]; then rm -f $W/exit.ask; echo "[$(date +%T)] back to Kindle confirmed during boot" >> $AL; return 0; fi
+    echo "$_bn" > $W/exit.ask; echo "[$(date +%T)] back-to-Kindle gesture during boot: waiting for a second one" >> $AL
+    return 1
+}
 # 回到 Kindle 必须总能做到。命令监听一次只做一条：Android 换页卡死时它可能还卡在上一条命令里，exit 排在后面一直轮不到
 # （2026-11-21 用户：番茄卡住后“回到 Kindle”没反应，只能强制重启；同一天 PW5 512 MB 的诊断里番茄编译把交换区占满）。
 # 发出去 8 秒内没被接走（do_exit 一开始就写 $W/exit.ack）、Android 还开着又没冻结：自己起一个进程直接做（veradroid.sh --exit），
 # 不经过命令监听。两边都做到了也没关系：do_exit 有锁，后到的那个什么都不做。
 exit_send() {
     rm -f $W/exit.ack
+    [ -f "$SYS/veradroid.log" ] && echo "[$(date +%T)] exit: asked by a gesture (${GEST:-?})" 2>/dev/null >> "$SYS/veradroid.log"
     send exit
     ( i=0
       while [ $i -lt 16 ]; do usleep 500000; [ -e $W/exit.ack ] || [ -f $W/frozen ] && exit 0; i=$((i + 1)); done
@@ -88,12 +139,12 @@ run_action() {
             else
                 : > $X/ctl/.act.$1.$$ && mv -f $X/ctl/.act.$1.$$ $X/ctl/act.$1; watch_ctl act.$1
             fi ;;
-        kindle|return) hint kindle "KINDLE|回 Kindle"; exit_send ;;
-        clear|refresh) hint clear "REFRESH|清残影"; _p=$(cat $W/epd.pid 2>/dev/null); [ -p $X/epd.fifo ] && [ -n "$_p" ] && kill -0 "$_p" 2>/dev/null && fifo_put FULL ;;
+        kindle|return) boot_exit_ok || return 0; hint kindle "KINDLE|回 Kindle"; exit_send ;;
+        clear|refresh) hint clear "REFRESH|清残影"; _p=$(cat $W/epd.pid 2>/dev/null); [ -p $X/epd.fifo ] && [ -n "$_p" ] && kill -0 "$_p" 2>/dev/null && fifo_put "FULL ${UF:-U}" ;;   # T = 双指轻点，U = 别的手势：显示桥先把之前 3 秒的现场写进日志（S23）
         invert) hint invert "INVERT|反色"; send invert ;;
         stop) hint power "STOP|关闭 Android"; send stop ;;
         restart) hint restart "RESTART|重启 Android"; send restart ;;
-        screenshot) hint camera "SCREENSHOT|截图"; send screenshot ;;
+        screenshot) send screenshot ;;       # 不先弹提示：会被拍进图里；存好后有“已截图”
         frontlight|lighton|lightoff)
             frontlight "$1"
             [ "$(lipc-get-prop com.lab126.powerd flIntensity 2>/dev/null)" = 0 ] && hint light "LIGHT|前光 关" || hint light "LIGHT|前光 开" ;;
@@ -146,8 +197,10 @@ step() {   # $1 = 属性 $2 = + / -  按 2 档调，范围 0..最大
     [ "$max" -gt 0 ] 2>/dev/null || return 0
     if [ $1 = flIntensity ]; then hint light "LIGHT|亮度 $n"; else hint warm "WARMTH|暖光 $n"; fi
 }
+GEST="$1${2:+ $2}"      # 记进日志：是哪个手势
 case "$1" in
-    clear)  POS=t; run_action "${G_TWO_TAP_ACT:-clear}" ;;      # 双指轻点（veradroid-input 固定发 clear）
+    clear)  POS=t; UF=T; run_action "${G_TWO_TAP_ACT:-clear}" ;;      # 双指轻点（veradroid-input 固定发 clear）
+    shot)   POS=t; run_action screenshot ;;                     # 两根手指同时点两个对角，和 Kindle 自己的截图一样（#753）
     invert) POS=t; run_action "${G_TWO_LONG_ACT:-invert}" ;;    # 双指长按 2 秒（固定发 invert）
     light)  POS=l; step flIntensity "$2" ;;                     # 左半屏上下滑
     warmth) [ "${HAS_WARMTH:-1}" = 0 ] && exit 0; POS=r; step currentAmberLevel "$2" ;;   # 右半屏上下滑（单冷光机型禁用）
@@ -161,6 +214,14 @@ case "$1" in
     auto-rotate-0|auto-rotate-90|auto-rotate-180|auto-rotate-270)
             send "rotate ${1#auto-rotate-}" ;;
     poke)   [ -f "$X/ctl/sleep" ] || [ -f "$W/saver_frozen" ] && exit 0
-            touch $W/lastinput 2>/dev/null   # 最近一次触摸（后台预编译据此判断“有人在用”，compile.sh）
+            # 最近一次触摸（$W/lastinput）已经在脚本开头记过了
+            # Wi-Fi 智能省电（WIFI_PS=auto，network.sh）：摸屏这一下就关省电，不等看门狗下一轮（最多 20 秒）；
+            # 已经关着（wifi.ps）、驱动切不了（wifi.psna）、正在静读（wifi.quiet：翻页不联网，看门狗见到流量再关）、冻结 / 回到 Kindle 时什么都不做
+            case "${WIFI_PS:-auto}" in on|off) ;; *)
+                [ "${WIFI_ACTIVE_S:-60}" = 0 ] || [ -f $W/wifi.ps ] || [ -f $W/wifi.psna ] || [ -f $W/wifi.quiet ] || [ -f $W/frozen ] || [ -f $W/idlefz ] || [ ! -f $VD/boot/lib/network.sh ] || (
+                    t() { echo "[$(date +%H:%M:%S) up=$(cut -d' ' -f1 /proc/uptime)] $*" >> $SYS/veradroid.log; }
+                    . $VD/boot/lib/network.sh && wifi_ps_off touch
+                ) </dev/null >/dev/null 2>&1 ;;
+            esac
             lipc-set-prop -i com.lab126.powerd touchScreenSaverTimeout 1 2>/dev/null ;;
 esac

@@ -36,7 +36,7 @@ appslim_vc() {
 }
 
 # 系统现在认的版本号（dumpsys，约 1 秒；刚装完 packages.xml 要过几秒才写盘，做的时候用这个）
-appslim_vc_live() { adb_sh "dumpsys package $1" 2>/dev/null | tr -d '\r' | sed -n 's/^ *versionCode=\([0-9]*\).*/\1/p' | head -n 1; }
+appslim_vc_live() { adb_sh "dumpsys package $1" 2>/dev/null | tr -d '\r' 2>/dev/null | sed -n 's/^ *versionCode=\([0-9]*\).*/\1/p' | head -n 1; }
 
 # 清单里这个包、这个版本的行（第 3 列起）：appslim_rows <包> <版本号>
 # 可选第 4 列 @lowmem：仅在低内存机型（lowmem_ram）生效
@@ -268,6 +268,8 @@ appslim_tick() {
     [ -f $W/booted ] || return 0
     [ -d $W/appslim.lock ] && return 0                 # 正在做（开机那一遍还没完）：下次再看
     [ -f $W/appslim.sig ] || return 0                  # 开机那一遍还没做过
+    type wake_in_grace >/dev/null 2>&1 && wake_in_grace && return 0
+    type reading_active_s >/dev/null 2>&1 && reading_active_s 15 && return 0
     at_m=$(stat -c %Y "$SYS/data/system/packages.xml" 2>/dev/null) || return 0
     [ "$at_m" = "$(cat $W/appslim.mtime 2>/dev/null)" ] && return 0
     at_s=$(appslim_sig)

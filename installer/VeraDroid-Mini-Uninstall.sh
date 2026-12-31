@@ -18,8 +18,14 @@ SYSTEM_IMG=/mnt/base-us/veradroid-mini-sys.img
 screen() {
     eips -c >/dev/null 2>&1 || true
     fb=
-    for c in "$VD/bin/fbink" "$(command -v fbink 2>/dev/null || true)" /var/local/kmc/bin/fbink /mnt/us/libkh/bin/fbink; do
-        [ -n "$c" ] && [ -x "$c" ] && "$c" -e >/dev/null 2>&1 && { fb=$c; break; }
+    # 用户存储是 noexec 挂载的（启动 Mini 时才改成可执行）：开机后还没启动过 Mini 时 $VD/bin/fbink 原地跑不了（Permission denied），
+    # 没装别的 fbink 的机器上就只剩 eips 的英文。跑不了就拷到 /var/tmp（内存盘；和管理器用同一个文件名，只留一份）再试
+    fbt=${VD_FBINK_TMP:-/var/tmp/vd-mini-mgr-fbink}
+    for c in "$fbt" "$VD/bin/fbink" "$(command -v fbink 2>/dev/null || true)" /var/local/kmc/bin/fbink /mnt/us/libkh/bin/fbink; do
+        [ -n "$c" ] && [ -x "$c" ] || continue
+        "$c" -e >/dev/null 2>&1 && { fb=$c; break; }
+        [ "$c" = "$fbt" ] && continue
+        cp -f "$c" "$fbt" 2>/dev/null && chmod 755 "$fbt" 2>/dev/null && "$fbt" -e >/dev/null 2>&1 && { fb=$fbt; break; }
     done
     ft=
     for c in /usr/java/lib/fonts/STHeitiMedium.ttf /usr/java/lib/fonts/STSongMedium.ttf /usr/java/lib/fonts/MYingHeiSMedium.ttf; do
@@ -80,6 +86,7 @@ rm -f "$VD/state/direct-boot.on" "$VD/state/boot-fail-count" "$VD/state/boot-kin
 if [ -f "$VD/boot/uninstall.sh" ]; then
     cp "$VD/boot/uninstall.sh" /tmp/veradroid-mini-uninstall.sh 2>/dev/null || true
     cd / && VD_PURGE=1 sh /tmp/veradroid-mini-uninstall.sh </dev/null >/dev/null 2>&1 || true
+    UN_SAID=1      # 结果它自己写在屏上，停一会儿就回 Kindle 主页；这里再画一遍会又盖成一页白
     rm -f /tmp/veradroid-mini-uninstall.sh
 else
     swapoff "$SYS/vdswap.img" 2>/dev/null || true
@@ -97,7 +104,7 @@ else
 fi
 
 for d in /mnt/us/documents /mnt/base-us/documents; do
-    for f in "$d/VeraDroid Mini 启动.sh" "$d/VeraDroid Mini 安装.sh" "$d/VeraDroid-Mini.sh" "$d/VeraDroid-Mini-Uninstall.sh" "$d/VeraDroid-Mini-Install.sh"; do
+    for f in "$d/VeraDroid Mini 启动.sh" "$d/VeraDroid Mini 安装.sh" "$d/VeraDroid-Mini.sh" "$d/VeraDroid-Mini-Update.sh" "$d/VeraDroid-Mini-Uninstall.sh" "$d/VeraDroid-Mini-Install.sh"; do
         [ -f "$f" ] && rm -f "$f" 2>/dev/null || true
         [ -d "$f.sdr" ] && rm -rf "$f.sdr" 2>/dev/null || true
         [ -d "${f%.sh}.sdr" ] && rm -rf "${f%.sh}.sdr" 2>/dev/null || true
@@ -111,7 +118,6 @@ done
 
 sync 2>/dev/null || true
 lipc-set-prop com.lab126.scanner doFullScan 1 >/dev/null 2>&1 || true
-screen "VeraDroid Mini 已卸载完成。" "VeraDroid Mini uninstalled."
-sleep 5
+[ -n "${UN_SAID:-}" ] || { screen "VeraDroid Mini 已卸载完成。" "VeraDroid Mini uninstalled."; sleep 5; }
 exit 0
 }

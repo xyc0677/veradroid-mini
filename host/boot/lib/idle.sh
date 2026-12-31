@@ -57,7 +57,7 @@ idle_freeze() {
         return 1
     fi
     net_pause
-    type wifi_ps_set >/dev/null 2>&1 && wifi_ps_set on 2>/dev/null || true
+    type wifi_ps_set >/dev/null 2>&1 && wifi_ps_set on 2>/dev/null && rm -f $W/wifi.ps $W/wifi.quiet || true   # 标记一起清：否则解冻后摸屏 / 看门狗以为“已经关着”，省电一直开着（WIFI_PS=auto/off 都失效）
     _in_c=0; read -r _in_c < $W/idle.n 2>/dev/null || true
     case "$_in_c" in ''|*[!0-9]*) _in_c=0 ;; esac
     echo $((_in_c + 1)) > $W/idle.n
@@ -76,7 +76,15 @@ idle_tick() {
     pb=; [ -r $W/idle.net ] && read -r pb < $W/idle.net 2>/dev/null || true
     echo "$b" > $W/idle.net
     if [ -f $W/idlefz ]; then
-        [ "$(freezer_state)" = FROZEN ] || { rm -f $W/idlefz; return 0; }
+        _ifs=$(freezer_state)
+        if [ "$_ifs" != FROZEN ]; then
+            if [ "$_ifs" != THAWED ]; then
+                idle_unfreeze; echo $now > $W/idle.woke
+            else
+                rm -f $W/idlefz
+            fi
+            return 0
+        fi
         wk=${IDLE_WAKE:-120}; case "$wk" in ''|*[!0-9]*) wk=120 ;; esac
         _ift=0; [ -r $W/idlefz.t ] && read -r _ift < $W/idlefz.t 2>/dev/null || true
         if [ "$n" = 0 ] || ! alive $W/input.pid || [ -f $W/fwd.id ] || [ -f $W/adbfwd.id ] || [ -f /tmp/mini-ota.lock ] || [ -f $W/mini-update.lock ] || pidof dex2oat >/dev/null 2>&1 || { [ -f $W/dl.active ] && [ $((now - $(idle_mtime $W/dl.active))) -lt 35 ]; } || { alive $W/bt.pid && { [ -s $W/bt.state ] || { type bt_input_present >/dev/null 2>&1 && bt_input_present; }; }; } || [ $((now - ${_ift:-0})) -ge "$wk" ]; then

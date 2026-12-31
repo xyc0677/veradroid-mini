@@ -100,6 +100,8 @@ if [ "$MODE" = check ]; then
     [ -f "$UPD/result.txt" ] && sed 's/^/last./' "$UPD/result.txt"
     exit 0
 fi
+# Mini 不能用这条路安装：下面认的是完整版的包（见 veradroid.sh 里“更新文件夹”那一段）。Mini 离线更新走安装器。
+[ "$MODE" = install ] && { lg "install refused: Mini is updated by its own installer, not from this folder"; exit 1; }
 [ "$MODE" = install ] || { echo "usage: localupdate.sh check | install [--start]"; exit 2; }
 START=; [ "${2:-}" = --start ] && START=1
 mkdir -p $W

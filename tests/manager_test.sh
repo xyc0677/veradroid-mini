@@ -87,7 +87,7 @@ printf '#!/bin/sh\necho su2 >> %s/su.log\n[ "$2" = "id -u" ] && { echo 0; exit 0
 # 能跑、但给的不是 root 的 su：要跳过
 SUBAD=$T/subad; printf '#!/bin/sh\necho bad >> %s/su.log\n[ "$2" = "id -u" ] && { echo 1000; exit 0; }\nexit 1\n' "$T" > "$SUBAD"
 chmod +x "$SU1" "$SU2" "$SUBAD"
-for k in install start repair uninstall; do
+for k in install start repair uninstall update; do
     src=installer/kual/extensions/VeraDroid-Mini/$k.sh
     grep -q 'VD_MINI_SU' "$src" || F "$k.sh: no su retry for non-root KUAL"
     if [ "$(id -u)" != 0 ]; then
@@ -131,6 +131,74 @@ o=$(sh -c ". '$T/kt.sh'; kill() { echo \"kill \$1\"; }; kill_tree 50" 2>&1)
 [ "$o" = "kill 80" ] || F "kill_tree must skip itself and its ancestors (got: $(echo $o))"
 grep -q '( ( cd / && VD_PURGE=$_un_purge exec setsid sh /tmp/vd-uninstall.sh ) & )' host/boot/lib/cmd.sh || F "cmd.sh must double-fork the uninstaller"
 grep -q 'VD_PURGE=$_un_purge exec sh /tmp/vd-uninstall.sh' host/boot/lib/cmd.sh || F "cmd.sh needs a no-setsid fallback for the uninstaller"
+
+# 完全退出（#462）：插件装了就交给插件的 stop.sh；没装自己跑 stop.sh（cd /、带原因），卡住不挂 KUAL；没在运行只提示
+grep -q -- '"--stop"' "$MENU" || F "manager menu should have the full-exit item"
+mini 20; printf '#!/bin/sh\necho plugin-stop > "%s/out"\n' "$K" > "$K/kstop.sh"
+( MGR_KUAL_STOP=$K/kstop.sh; export MGR_KUAL_STOP; run --stop )
+[ "$(cat "$K/out" 2>/dev/null)" = plugin-stop ] || F "--stop should hand over to the VeraDroid-Mini plugin's stop.sh"
+mini 21; ( MGR_KUAL_STOP=$K/none; export MGR_KUAL_STOP; run --stop ); rc=$?
+{ [ "$rc" = 0 ] && grep -q '没有在运行' "$K/log"; } || F "--stop when not running should just say so (rc $rc)"
+mini 22; mkdir -p "$K/w"; : > "$K/w/frozen"
+printf '#!/bin/sh\npwd > "%s/cwd"; echo "$VD_STOP_REASON" > "%s/why"; rm -f "%s/w/frozen"\n' "$K" "$K" "$K" > "$K/veradroid-mini/boot/stop.sh"
+( MGR_KUAL_STOP=$K/none; export MGR_KUAL_STOP; run --stop ); rc=$?
+{ [ "$rc" = 0 ] && grep -q '可以插电脑' "$K/log"; } || F "--stop fallback should succeed: $(tail -2 "$K/log")"
+{ [ "$(cat "$K/cwd")" = / ] && [ "$(cat "$K/why")" = "mini manager stop" ]; } || F "fallback stop.sh should run from / with a reason"
+: > "$K/w/frozen"; printf '#!/bin/sh\nsleep 20\n' > "$K/veradroid-mini/boot/stop.sh"
+_t0=$(date +%s); ( MGR_KUAL_STOP=$K/none MGR_STOP_WAIT=2; export MGR_KUAL_STOP MGR_STOP_WAIT; run --stop ); rc=$?; _t1=$(date +%s)
+{ [ "$rc" = 1 ] && [ $((_t1 - _t0)) -lt 10 ] && grep -q '还没做完' "$K/log"; } || F "a hung stop.sh must not hang the manager (rc $rc, $((_t1 - _t0)) s)"
+mini 23; mkdir -p "$K/w"; : > "$K/w/frozen"; run --status
+grep -q '完全退出' "$K/log" || F "status of a frozen Mini should tell to exit before USB"
+
+# 在线更新（--update）：启动包里有书库更新程序就交给它，退出码原样带回
+mini 24; printf '#!/bin/sh\necho "VD=$VD" > "%s/lu.ran"\nexit 7\n' "$K" > "$K/veradroid-mini/boot/library-update.sh"
+run --update; rc=$?
+{ [ "$rc" = 7 ] && [ "$(cat "$K/lu.ran" 2>/dev/null)" = "VD=$K/veradroid-mini" ]; } || F "--update should hand over to boot/library-update.sh and keep its exit code (rc $rc)"
+grep -q '正在检查并执行' "$K/log" && F "--update must not draw its own message over library-update.sh"
+# 那个程序语法坏了 / 老版本没有：走原来的办法，更新完卸掉自己挂上的系统盘，并说出结果
+oldupd() { # 编号 mini_update_run 的返回值 更新后的版本
+    mini "$1"; mkdir -p "$K/veradroid-mini/boot/lib"; echo 0.4.100 > "$K/veradroid-mini/build"
+    printf 'storage_umount() { : > "%s/umounted"; }\n' "$K" > "$K/veradroid-mini/boot/lib/common.sh"
+    printf 'mini_update_run() { echo %s > "%s/veradroid-mini/build"; return %s; }\n' "$3" "$K" "$2" > "$K/veradroid-mini/boot/lib/mini-update.sh"
+    : > "$K/mounts"
+}
+oldupd 25 0 0.4.101; echo 'if then' > "$K/veradroid-mini/boot/library-update.sh"
+( MGR_MOUNTS=$K/mounts; export MGR_MOUNTS; run --update ); rc=$?
+{ [ "$rc" = 0 ] && grep -q '更新完成：0.4.100 → 0.4.101' "$K/log"; } || F "old-style update should report old -> new (rc $rc): $(tail -2 "$K/log")"
+[ -f "$K/umounted" ] || F "old-style update must unmount the system image it mounted"
+oldupd 26 0 0.4.100; ( MGR_MOUNTS=$K/mounts; export MGR_MOUNTS; run --update ); rc=$?
+{ [ "$rc" = 0 ] && grep -q '没有更新' "$K/log"; } || F "unchanged version should say nothing was updated (rc $rc)"
+oldupd 27 1 0.4.100; ( MGR_MOUNTS=$K/mounts; export MGR_MOUNTS; run --update ); rc=$?
+{ [ "$rc" = 1 ] && grep -q '没有成功' "$K/log"; } || F "failed update should say so and return 1 (rc $rc)"
+oldupd 28 0 0.4.101; echo "/dev/loop0 $K/sys ext4 rw 0 0" > "$K/mounts"; ( MGR_MOUNTS=$K/mounts; export MGR_MOUNTS; run --update )
+[ -f "$K/umounted" ] && F "a system image that was already mounted must stay mounted"
+oldupd 29 0 0.4.101; mkdir -p "$K/w"; echo $$ > "$K/w/pid"; ( MGR_MOUNTS=$K/mounts; export MGR_MOUNTS; run --update )
+[ -f "$K/umounted" ] && F "must not unmount under a live Android"
+mini 30; DRY_RUN=1 run --update; grep -q 'DRY_RUN' "$K/log" || F "--update dry run"
+
+# KUAL 插件“在线更新”（update.sh）：有书库更新程序就跑它、退出码带回；老版本没有就改走 install.sh；没装只提示
+KU=installer/kual/extensions/VeraDroid-Mini/update.sh
+python3 - "$PWD/installer/kual/extensions/VeraDroid-Mini/menu.json" <<'PY' || F "KUAL menu: update item / priorities"
+import json, sys
+it = json.load(open(sys.argv[1], encoding="utf-8"))["items"][0]["items"]
+assert [i["priority"] for i in it] == list(range(1, len(it) + 1))
+assert sum(i["params"].endswith("/update.sh") for i in it) == 1
+assert all(i["exitmenu"] is True and i["action"] == "/bin/sh" for i in it)
+# 天天要点的“启动”排第一；“安装 / 重装”点了撤不回来、要等它装完，不放在前面（反馈：想点启动误点成重装）
+assert it[0]["params"].endswith("/start.sh"), "start must be the first item"
+assert [n for n, i in enumerate(it) if i["params"].endswith("/install.sh")] == [4], "install / reinstall goes after the everyday items"
+assert [n for n, i in enumerate(it) if i["params"].endswith("/uninstall.sh")] == [len(it) - 1], "uninstall stays last"
+PY
+grep -q '"$uK/update.sh"' host/boot/uninstall.sh || F "uninstall.sh should remove the KUAL update.sh"
+kmk() { mini "$1"; mkdir -p "$K/ext"; sed -e 's/"$(id -u 2>\/dev\/null)" != 0/"0" != 0/' -e 's/^\( *\)sleep [0-9]*\( .*\)\{0,1\}$/\1:/' "$KU" > "$K/ext/update.sh"
+           printf '#!/bin/sh\n: > "%s/installer.ran"\nexit 3\n' "$K" > "$K/ext/install.sh"; }
+krun() { VD=$K/veradroid-mini VD_KUAL_LOG=$K/kual.log sh "$K/ext/update.sh" </dev/null >/dev/null 2>&1; }
+kmk 31; rm -rf "$K/veradroid-mini/boot"; krun; rc=$?
+{ [ "$rc" = 1 ] && [ ! -f "$K/installer.ran" ] && grep -q 'not installed' "$K/kual.log"; } || F "KUAL update without Mini: rc 1, no installer (rc $rc)"
+kmk 32; : > "$K/veradroid-mini/boot/veradroid.sh"; printf '#!/bin/sh\npwd > "%s/lu.cwd"\nexit 5\n' "$K" > "$K/veradroid-mini/boot/library-update.sh"; krun; rc=$?
+{ [ "$rc" = 5 ] && [ "$(cat "$K/lu.cwd" 2>/dev/null)" = / ] && [ ! -f "$K/installer.ran" ] && grep -q 'library-update.sh rc=5' "$K/kual.log"; } || F "KUAL update should run library-update.sh from / and keep its exit code (rc $rc)"
+kmk 33; : > "$K/veradroid-mini/boot/veradroid.sh"; krun; rc=$?
+{ [ "$rc" = 3 ] && [ -f "$K/installer.ran" ] && grep -q 'falling back to install.sh' "$K/kual.log"; } || F "KUAL update on an old Mini should fall back to install.sh (rc $rc)"
 
 [ "$fail" = 0 ] && echo "PASS manager_test"
 exit "$fail"

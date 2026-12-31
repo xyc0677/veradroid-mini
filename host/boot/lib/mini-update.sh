@@ -6,7 +6,7 @@
 #   - $VD/boot/ (preserving mini-config.conf)
 #   - $VD/models/ (if included in boot bundle)
 #   - $SYS/rootfs/system/priv-app/MiniStub/MiniStub.apk (chmod 644)
-#   - /mnt/us/documents/VeraDroid-Mini.sh (chmod 755)
+#   - /mnt/us/documents/VeraDroid-Mini.sh, VeraDroid-Mini-Update.sh (chmod 755)
 #   - $VD/build
 # NEVER touches $SYS/data (preserves WeRead login, books, and settings 100%).
 #
@@ -31,15 +31,41 @@ _mu_json_get() {
     sed -n "s/.*\"$1\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" "$2" 2>/dev/null | head -n 1
 }
 
+# 数字字段（清单里 "boot_size": 5395582 不带引号；带引号的也认）。_mu_json_get 只认带引号的值，boot_size 一直取成空，
+# 下载进度从来没显示过百分比，只有“已下载 N MB”（走查 12-24）
+_mu_json_num() {
+    sed -n "s/.*\"$1\"[[:space:]]*:[[:space:]]*\"\{0,1\}\([0-9][0-9]*\)\"\{0,1\}.*/\1/p" "$2" 2>/dev/null | head -n 1
+}
+
 _mu_sha256() {
     sha256sum "$1" 2>/dev/null | awk '{print tolower($1); exit}'
 }
+
+# 装着的 base.apk / boot.art：按 大小:时间:inode 缓存（common.sh vd_sha256c）；下载的临时文件照旧现算
+_mu_sha256c() { if type vd_sha256c >/dev/null 2>&1; then vd_sha256c "$1"; else _mu_sha256 "$1"; fi; }
 
 _mu_valid_sha256() {
     case "$1" in
         ''|*[!0-9a-fA-F]*) return 1 ;;
     esac
     [ "${#1}" -eq 64 ]
+}
+
+# 安装包里全部 dex（classes*.dex，按文件名排序）连起来的 sha256。同一个版本从不同渠道下载，安装包只差渠道标记，整个文件的 sha256
+# 不同、程序是一样的：2.1.2 有三台机器因此认不出、一直自己编（单核 10 分钟编不完）。编好的代码只跟 dex 有关，ART 装载时还会再核对 dex 的校验。
+# 67 MB 的 dex 在 PW5 模拟器上要 15 秒，按安装包的 sha256 记在 $SYS/data/.weread-dex.sha，一个安装包只算一次。
+_mu_dex_sha() { # base.apk 它的sha256
+    _mdx_c="$SYS/data/.weread-dex.sha"; _mdx_a=; _mdx_d=
+    [ -r "$_mdx_c" ] && read -r _mdx_a _mdx_d < "$_mdx_c" 2>/dev/null
+    if [ "$_mdx_a" = "$2" ] && _mu_valid_sha256 "$_mdx_d"; then echo "$_mdx_d"; return 0; fi
+    _mdx_n=$(unzip -l "$1" 'classes*.dex' 2>/dev/null | awk '{print $NF}' | grep '^classes[0-9]*\.dex$' | LC_ALL=C sort)
+    [ -n "$_mdx_n" ] || return 1
+    rm -f "$_mdx_c.bad"
+    _mdx_d=$(for _mdx_f in $_mdx_n; do unzip -p "$1" "$_mdx_f" 2>/dev/null || : > "$_mdx_c.bad"; done | sha256sum 2>/dev/null | cut -d' ' -f1)
+    [ -f "$_mdx_c.bad" ] && { rm -f "$_mdx_c.bad"; return 1; }      # 没读全：这次不算，也不记
+    _mu_valid_sha256 "$_mdx_d" || return 1
+    echo "$2 $_mdx_d" > "$_mdx_c" 2>/dev/null
+    echo "$_mdx_d"
 }
 
 _mu_valid_url() {
@@ -53,6 +79,20 @@ _mu_valid_url() {
     esac
 }
 
+# curl 的退出码说成一句人话（面板上的失败提示用；和完整版联网入口的 vd_dl_why 同一套说法）
+_mu_curl_why() {
+    case "$1" in
+        6) echo "解析不了域名，curl 6" ;;
+        7) echo "连不上服务器，curl 7" ;;
+        28) echo "超时，网络太慢或没有响应，curl 28" ;;
+        35|51|58|60|77) echo "安全连接握手失败，curl $1" ;;
+        22) echo "服务器返回错误，curl 22" ;;
+        18|56) echo "下载中途断了，curl $1" ;;
+        ''|0) echo "没有下到内容" ;;
+        *) echo "curl $1" ;;
+    esac
+}
+
 _mu_fetch_one() { # url out max_time max_tries
     _mfo_url=$1
     _mfo_out=$2
@@ -61,17 +101,24 @@ _mu_fetch_one() { # url out max_time max_tries
     _mfo_part="${_mfo_out}.part"
     _mfo_cont=""
     [ "$_mfo_mt" -gt 120 ] 2>/dev/null && _mfo_cont="-C -"
+    # 取清单这种小文件（单次上限不超过 30 秒）不再让 curl 自己重试：外面这层已经在重试了，叠起来一次“尝试”最长 1 分半，
+    # 镜像 2 次 + 主站 4 次要 9 分钟，面板上一直只有“正在连接更新服务器...”（#598，KPW4）。大文件照旧。
+    _mfo_rt="--retry 2 --retry-delay 2"
+    [ "$_mfo_mt" -le 30 ] 2>/dev/null && _mfo_rt=
     if command -v curl >/dev/null 2>&1; then
         _mfo_try=0
         while [ "$_mfo_try" -lt "$_mfo_max" ]; do
             _mfo_try=$((_mfo_try + 1))
             _mfo_rc=0
             [ -n "$_mfo_cont" ] || rm -f "$_mfo_part" 2>/dev/null || true
+            # 面板上的提示跟着走：哪条线路、第几次（只有调用方给了 _MU_NOTE 才写）
+            [ -n "${_MU_NOTE:-}" ] && mini_update_write_res "RUN|${_MU_NOTE}（${_MU_LINE:-}第 $_mfo_try/$_mfo_max 次）"
             curl -4 --http1.1 $_mu_co $_mu_insec -fsSL $_mfo_cont \
                 --speed-time 20 --speed-limit 2048 \
                 --connect-timeout 10 --max-time "$_mfo_mt" \
-                --retry 2 --retry-delay 2 \
+                $_mfo_rt \
                 "$_mfo_url" -o "$_mfo_part" >/dev/null 2>&1 || _mfo_rc=$?
+            _MU_LAST_RC=$_mfo_rc
             if [ "$_mfo_rc" = 0 ] && [ -s "$_mfo_part" ]; then
                 mv -f "$_mfo_part" "$_mfo_out" 2>/dev/null && return 0
                 rm -f "$_mfo_part" "$_mfo_out" 2>/dev/null || true
@@ -124,6 +171,20 @@ _mu_fetch_one() { # url out max_time max_tries
     return 1
 }
 
+# MiniStub.apk 该放哪个目录；找不到时什么都不输出。只读镜像（system.sqsh，可能在 $SYS 也可能在 $VD，同 sqsh_find_image）
+# 模式放 $SYS/apks，启动时绑到镜像上；安卓没在运行时镜像没挂，按“系统盘已挂上 + 有镜像文件”判断
+_mu_ministub_dir() {
+    if [ -f "${W:-/dev/shm/veradroid-mini}/sqsh.mounted" ] || grep -q " $SYS/rootfs/system squashfs " /proc/mounts 2>/dev/null; then
+        echo "$SYS/apks"
+    elif [ -d "$SYS/rootfs/system/priv-app" ]; then
+        echo "$SYS/rootfs/system/priv-app/MiniStub"
+    elif [ -d "$SYS/system/priv-app" ]; then
+        echo "$SYS/system/priv-app/MiniStub"
+    elif { [ -f "$SYS/system.sqsh" ] || [ -f "$VD/system.sqsh" ]; } && { [ -d "$SYS/data" ] || [ -d "$SYS/rootfs" ]; }; then
+        echo "$SYS/apks"
+    fi
+}
+
 _mu_fetch() { # url out max_time — tries dl.wenjin.jp mirror first, immediately fails over to veradroid.wenjin.jp on 404/error
     _mf_url=$1
     _mf_out=$2
@@ -132,9 +193,19 @@ _mu_fetch() { # url out max_time — tries dl.wenjin.jp mirror first, immediatel
     case "$_mf_url" in
         https://veradroid.wenjin.jp/*)
             _mf_mir="https://dl.wenjin.jp/${_mf_url#https://veradroid.wenjin.jp/}"
-            _mu_fetch_one "$_mf_mir" "$_mf_out" "$_mf_mt" 2 && return 0
-            rm -f "${_mf_out}.part" "$_mf_out" 2>/dev/null || true
-            _mu_fetch_one "$_mf_url" "$_mf_out" "$_mf_mt" 4 && return 0
+            # 这一次更新里镜像已经不通、主线路通过（_MU_MIR_BAD）：后面的文件直接先走主线路，不再每个文件都先等镜像超时
+            # （走查 12-24：镜像连不上时，启动包和面板应用各白等约 70 秒，屏幕上还没有任何变化）
+            if [ "${_MU_MIR_BAD:-0}" = 1 ]; then
+                _MU_LINE="主线路，"; _mu_fetch_one "$_mf_url" "$_mf_out" "$_mf_mt" 4 && { _MU_LINE=; return 0; }
+                rm -f "${_mf_out}.part" "$_mf_out" 2>/dev/null || true
+                _MU_LINE="镜像线路，"; _mu_fetch_one "$_mf_mir" "$_mf_out" "$_mf_mt" 2 && { _MU_LINE=; return 0; }
+                _MU_LINE=
+            else
+                _MU_LINE="镜像线路，"; _mu_fetch_one "$_mf_mir" "$_mf_out" "$_mf_mt" 2 && { _MU_LINE=; return 0; }
+                rm -f "${_mf_out}.part" "$_mf_out" 2>/dev/null || true
+                _MU_LINE="主线路，"; _mu_fetch_one "$_mf_url" "$_mf_out" "$_mf_mt" 4 && { _MU_LINE=; _MU_MIR_BAD=1; return 0; }
+                _MU_LINE=
+            fi
             ;;
         https://dl.wenjin.jp/*)
             _mf_orig="https://veradroid.wenjin.jp/${_mf_url#https://dl.wenjin.jp/}"
@@ -238,7 +309,7 @@ mini_update_sync_aot() { # manifest_path tmp_dir
 
     _ma_oat="$_ma_app/oat/arm"
     _ma_cur_sz=0
-    [ -f "$_ma_oat/base.odex" ] && _ma_cur_sz=$(wc -c < "$_ma_oat/base.odex" 2>/dev/null | tr -d ' ')
+    [ -f "$_ma_oat/base.odex" ] && _ma_cur_sz=$(stat -Lc %s "$_ma_oat/base.odex" 2>/dev/null || wc -c < "$_ma_oat/base.odex" 2>/dev/null | tr -d ' ')
     _ma_cur_flt=""
     [ -f "$_ma_oat/base.odex" ] && _ma_cur_flt=$(dd if="$_ma_oat/base.odex" bs=4096 count=4 2>/dev/null | tr '\0' '\n' 2>/dev/null | sed -n '/^compiler-filter$/{n;p;q;}')
     # 已经是全量编译（speed / everything，>= 30 MiB）：跳过。speed-profile / space 带 app image 的：清单里有全量包（aotfull_*）就升级，
@@ -251,9 +322,9 @@ mini_update_sync_aot() { # manifest_path tmp_dir
             if [ "${_ma_cur_sz:-0}" -ge 31457280 ] 2>/dev/null && [ -s "$_ma_oat/base.art" ]; then _ma_have_sp=1; fi ;;
     esac
 
-    _ma_apk_sha=$(_mu_sha256 "$_ma_app/base.apk")
+    _ma_apk_sha=$(_mu_sha256c "$_ma_app/base.apk")
     [ -n "$_ma_apk_sha" ] || { _ma_skip "base.apk unreadable"; return 0; }
-    _ma_tag=""
+    _ma_tag=""; _ma_dex=
     for _ma_t in 197 212; do
         _ma_msha=$(_mu_json_get "aot_${_ma_t}_apk_sha256" "$_ma_man" | tr 'A-Z' 'a-z')
         if [ -n "$_ma_msha" ] && [ "$_ma_msha" = "$_ma_apk_sha" ]; then
@@ -261,7 +332,18 @@ mini_update_sync_aot() { # manifest_path tmp_dir
             break
         fi
     done
-    [ -n "$_ma_tag" ] || { _ma_skip "base.apk ${_ma_apk_sha%${_ma_apk_sha#????????}} is not a build we have AOT for (left to the local compile)"; return 0; }
+    # 整个文件对不上：再比程序内容（_mu_dex_sha），一样就当成清单里那个版本，后面按它的 sha256 核对包
+    if [ -z "$_ma_tag" ] && grep -q '"aot_[0-9]*_dex_sha256"' "$_ma_man" 2>/dev/null; then
+        _ma_dex=$(_mu_dex_sha "$_ma_app/base.apk" "$_ma_apk_sha")
+        for _ma_t in 197 212; do
+            [ -n "$_ma_dex" ] && [ "$(_mu_json_get "aot_${_ma_t}_dex_sha256" "$_ma_man" | tr 'A-Z' 'a-z')" = "$_ma_dex" ] || continue
+            _ma_msha=$(_mu_json_get "aot_${_ma_t}_apk_sha256" "$_ma_man" | tr 'A-Z' 'a-z')
+            _mu_valid_sha256 "$_ma_msha" || continue
+            type t >/dev/null 2>&1 && t "mini-update: base.apk ${_ma_apk_sha%${_ma_apk_sha#????????}} has the same dex as build $_ma_t, using its AOT"
+            _ma_tag=$_ma_t; _ma_apk_sha=$_ma_msha; break
+        done
+    fi
+    [ -n "$_ma_tag" ] || { _ma_skip "base.apk ${_ma_apk_sha%${_ma_apk_sha#????????}} is not a build we have AOT for${_ma_dex:+, dex ${_ma_dex%${_ma_dex#????????}}} (left to the local compile)"; return 0; }
 
     case "$(uname -r)" in
         3.*|4.1.*) _ma_fam=legacy ;;
@@ -318,7 +400,7 @@ mini_update_sync_aot() { # manifest_path tmp_dir
             apk_sha256)      _ma_want_apk=$(printf '%s' "$_ma_v" | tr -cd '0-9a-fA-F' | tr 'A-Z' 'a-z') ;;
         esac
     done < "$_ma_ext/meta.txt"
-    _ma_boot_sha=$(_mu_sha256 "$_ma_boot")
+    _ma_boot_sha=$(_mu_sha256c "$_ma_boot")
     if [ "$_ma_want_boot" != "$_ma_boot_sha" ] || [ "$_ma_want_apk" != "$_ma_apk_sha" ]; then
         rm -rf "$_ma_ext" "$_ma_tgz" 2>/dev/null || true
         _ma_skip "skip AOT $_ma_tag/$_ma_fam (boot.art or apk sha mismatch)"
@@ -405,6 +487,9 @@ weread_aot_autosync() {
 weread_aot_autosync_tick() {
     [ -f "$W/weread.aot.sync.started" ] && return 0
     [ -f "$W/booted" ] || return 0
+    # 512MB 单核礼让：唤醒黄金窗口或用户最近 30 秒内正在活跃翻页阅读时推迟，避免下载/解压几十 MB 引发 I/O 卡顿
+    type wake_in_grace >/dev/null 2>&1 && wake_in_grace && return 0
+    type reading_active_s >/dev/null 2>&1 && reading_active_s 30 && return 0
     _wat_r=$(cut -d' ' -f1 "$W/weread.aot.sync.retry" 2>/dev/null | tr -cd '0-9')
     [ -n "$_wat_r" ] && [ "$(cut -d. -f1 /proc/uptime 2>/dev/null || echo 0)" -lt "$_wat_r" ] 2>/dev/null && return 0
     [ -f "$SYS/data/system/packages.list" ] && grep -q '^com.tencent.weread.eink ' "$SYS/data/system/packages.list" 2>/dev/null || return 0
@@ -420,6 +505,7 @@ weread_aot_autosync_tick() {
 # 下载失败（日志里只有 “AOT fetch failed (network or no room)”），写满的这段时间里 Kindle 自己用 /tmp 的程序也跟着出错。
 # 开机后自动同步（weread_aot_autosync）早就下在 aot-dl/ 里；这里用单独的 aot-upd.<pid>，两边同时跑也不会删到对方的文件。
 mini_update_aot_here() { # manifest
+    [ -n "${MU_RESCUE:-}" ] && return 0     # 启动失败后的救援更新（veradroid.sh vd_libfail）：只换启动包，不下 AOT
     _mah_d="${VD:-/mnt/base-us/veradroid-mini}/aot-upd.$$"
     rm -rf "${VD:-/mnt/base-us/veradroid-mini}"/aot-upd.* 2>/dev/null
     _mah_free=$(df -k "${VD:-/mnt/base-us/veradroid-mini}" 2>/dev/null | awk 'NR>1{a=$4} END{print a+0}')
@@ -431,6 +517,15 @@ mini_update_aot_here() { # manifest
     mini_update_sync_aot "$1" "$_mah_d" || true
     rm -rf "$_mah_d" 2>/dev/null
     return 0
+}
+
+# 更新防护（S20，0.4.91：common.sh 在老 BusyBox 的 sh 上语法错误，装上以后启动、在线更新都跑不了）：
+# 新启动包解开以后、替换以前，用这台机器自己的 sh 把包里所有 .sh 解析一遍（sh -n，只解析不执行）。
+# 输出没通过的文件（相对路径: 第一行错误），全过什么都不输出
+_mu_shcheck() { # 目录
+    find "$1" -type f -name '*.sh' 2>/dev/null | while IFS= read -r _msc_f; do
+        _msc_e=$(sh -n "$_msc_f" 2>&1) || printf '%s: %s\n' "${_msc_f#$1/}" "$(printf '%s' "$_msc_e" | head -n 1)"
+    done
 }
 
 mini_update_run() {
@@ -481,13 +576,16 @@ mini_update_run() {
 
     # 1. Fetch remote manifest
     _mu_manifest="$_mu_tmp/mini-latest.json"
+    _MU_NOTE="正在连接更新服务器…"; _MU_LAST_RC=
     if ! _mu_fetch "$MINI_UPDATE_MANIFEST_URL" "$_mu_manifest" 30; then
+        _MU_NOTE=
         _mu_cleanup
-        mini_update_write_res "ERR|连接更新服务器失败，请检查 Wi-Fi"
+        mini_update_write_res "ERR|连接更新服务器失败（$(_mu_curl_why "$_MU_LAST_RC")），请检查 Wi-Fi"
         type t >/dev/null 2>&1 && t "mini-update: failed to fetch manifest"
         return 1
     fi
 
+    _MU_NOTE=
     _mu_ver=$(_mu_json_get "version" "$_mu_manifest")
     _mu_build=$(_mu_json_get "build" "$_mu_manifest")
     _mu_boot_url=$(_mu_json_get "boot_url" "$_mu_manifest")
@@ -570,7 +668,7 @@ mini_update_run() {
     _mu_boot_tgz="$_mu_tmp/veradroid-mini-boot.tgz"
     _mu_apk="$_mu_tmp/MiniStub.apk"
     # 下载进度（#172）：每 2 秒看一眼下了多少；清单里有 boot_size 就报百分比，没有就报已下载多少 MB
-    _mu_boot_size=$(_mu_json_get "boot_size" "$_mu_manifest"); case "$_mu_boot_size" in ''|*[!0-9]*) _mu_boot_size=0 ;; esac
+    _mu_boot_size=$(_mu_json_num "boot_size" "$_mu_manifest"); case "$_mu_boot_size" in ''|*[!0-9]*) _mu_boot_size=0 ;; esac
     : > "$_mu_tmp/.dl" 2>/dev/null
     ( while [ -f "$_mu_tmp/.dl" ]; do
           sleep 2; [ -f "$_mu_tmp/.dl" ] || break
@@ -583,7 +681,10 @@ mini_update_run() {
     _mu_dlp=$!
     # boot 包 / MiniStub 给 600 秒：大于 120 秒 _mu_fetch_one 才开断点续传（-C -）。以前 120 秒、不续传，每次重试都从零开始，
     # 夜里服务器出口只有几 KB/s 时 3.6 MB 的 boot 包永远下不完，面板一直报“下载系统脚本包失败”（#106 KPW4：实测 7 KB/s）
+    # 还没下到字节时（在连线路）上面的进度循环不写字：让 _mu_fetch_one 每次尝试前写一句带线路的提示，下到字节后进度循环接手
+    _MU_NOTE="正在下载系统更新包…"
     _mu_fetch "$_mu_boot_url" "$_mu_boot_tgz" 600; _mu_frc=$?
+    _MU_NOTE=
     rm -f "$_mu_tmp/.dl" 2>/dev/null; kill "$_mu_dlp" 2>/dev/null
     if [ "$_mu_frc" != 0 ]; then
         _mu_cleanup
@@ -591,14 +692,19 @@ mini_update_run() {
         type t >/dev/null 2>&1 && t "mini-update: failed to download boot bundle"
         return 1
     fi
+    _MU_NOTE="正在下载面板应用…"
     if ! _mu_fetch "$_mu_apk_url" "$_mu_apk" 600; then
+        _MU_NOTE=
         _mu_cleanup
         mini_update_write_res "ERR|下载 MiniStub 失败"
         type t >/dev/null 2>&1 && t "mini-update: failed to download MiniStub.apk"
         return 1
     fi
+    _MU_NOTE=
 
     # 5. Verify SHA256 hashes & archive integrity
+    # 下完以后校验、解压、逐个检查脚本在老机型上要二三十秒（走查 0.4.120：屏幕这段时间还停在“正在下载面板应用…”）
+    mini_update_write_res "RUN|下载完成，正在校验更新包..."
     _mu_got_boot=$(_mu_sha256 "$_mu_boot_tgz")
     if [ "$_mu_got_boot" != "$_mu_boot_sha" ]; then
         _mu_cleanup
@@ -626,6 +732,25 @@ mini_update_run() {
         _mu_cleanup
         mini_update_write_res "ERR|更新包内容不完整"
         type t >/dev/null 2>&1 && t "mini-update: boot/veradroid.sh missing or invalid"
+        return 1
+    fi
+    _mu_shbad=$(_mu_shcheck "$_mu_stage")
+    if [ -n "$_mu_shbad" ]; then
+        mkdir -p "$VD/logs" 2>/dev/null
+        { echo "[$(date '+%Y-%m-%d %H:%M:%S')] mini-update $_mu_build: scripts in the new boot bundle do not parse on this device's sh, NOT installed:"
+          printf '%s\n' "$_mu_shbad"; } >> "$VD/logs/update-check.log" 2>/dev/null
+        _mu_cleanup
+        mini_update_write_res "ERR|新版本的启动脚本在本机校验没通过，未安装（日志 veradroid-mini/logs/update-check.log）"
+        type t >/dev/null 2>&1 && t "mini-update: $_mu_build not installed, scripts do not parse here: $(printf '%s' "$_mu_shbad" | head -n 3 | tr '\n' ' ')"
+        return 1
+    fi
+
+    # 系统盘没挂上之类的情况要在替换启动包以前就停下：以前换完 boot/ 才报错，版本号没写，新旧混着。
+    # 救援更新（MU_RESCUE，启动脚本坏了、系统盘还没挂）本来就只指望换启动包，照旧往下走
+    if [ -z "${MU_RESCUE:-}" ] && [ -z "$(_mu_ministub_dir)" ]; then
+        _mu_cleanup
+        mini_update_write_res "ERR|找不到 MiniStub 系统目录"
+        type t >/dev/null 2>&1 && t "mini-update: priv-app dir not found under $SYS, nothing replaced"
         return 1
     fi
 
@@ -722,14 +847,7 @@ mini_update_run() {
     fi
 
     # 7. Atomically update MiniStub.apk (NEVER touches $SYS/data; supports read-only SquashFS /system via $SYS/apks/MiniStub.apk bind-mount)
-    _mu_apk_dir=""
-    if [ -f "${W:-/dev/shm/veradroid-mini}/sqsh.mounted" ] || grep -q " $SYS/rootfs/system squashfs " /proc/mounts 2>/dev/null; then
-        _mu_apk_dir="$SYS/apks"
-    elif [ -d "$SYS/rootfs/system/priv-app" ]; then
-        _mu_apk_dir="$SYS/rootfs/system/priv-app/MiniStub"
-    elif [ -d "$SYS/system/priv-app" ]; then
-        _mu_apk_dir="$SYS/system/priv-app/MiniStub"
-    fi
+    _mu_apk_dir=$(_mu_ministub_dir)
     if [ -z "$_mu_apk_dir" ]; then
         _mu_cleanup
         mini_update_write_res "ERR|找不到 MiniStub 系统目录"
@@ -749,6 +867,11 @@ mini_update_run() {
         return 1
     fi
     chown 0:0 "$_mu_apk_dir/MiniStub.apk" 2>/dev/null || true
+    # ext4 里有旧的 /system、又有只读镜像：下次启动用的是镜像，$SYS/apks 里也要放一份
+    if [ "$_mu_apk_dir" != "$SYS/apks" ] && { [ -f "$SYS/system.sqsh" ] || [ -f "$VD/system.sqsh" ]; } && mkdir -p "$SYS/apks" 2>/dev/null; then
+        cp -f "$_mu_apk" "$SYS/apks/MiniStub.apk.new.$$" 2>/dev/null && chmod 644 "$SYS/apks/MiniStub.apk.new.$$" 2>/dev/null \
+            && mv -f "$SYS/apks/MiniStub.apk.new.$$" "$SYS/apks/MiniStub.apk" 2>/dev/null || rm -f "$SYS/apks/MiniStub.apk.new.$$" 2>/dev/null
+    fi
 
     # 8. Update bookshelf launch script /mnt/us/documents/VeraDroid-Mini.sh
     if [ -f "$_mu_stage/entries/VeraDroid-Mini.sh" ]; then
@@ -759,6 +882,16 @@ mini_update_run() {
             cp -f "$_mu_stage/entries/VeraDroid-Mini.sh" "/mnt/us/documents/VeraDroid-Mini.sh" 2>/dev/null || true
             chmod 755 "/mnt/us/documents/VeraDroid-Mini.sh" 2>/dev/null || true
         fi
+    fi
+
+    # 书库的“更新”入口（#571）。它可能正是现在在跑的那个脚本：先写临时文件再改名，不原地覆盖
+    if [ -f "$_mu_stage/entries/VeraDroid-Mini-Update.sh" ]; then
+        for _mu_ed in "$VD/entries" /mnt/us/documents; do
+            [ -d "$_mu_ed" ] || continue
+            _mu_ef="$_mu_ed/VeraDroid-Mini-Update.sh"
+            cp -f "$_mu_stage/entries/VeraDroid-Mini-Update.sh" "$_mu_ef.tmp.$$" 2>/dev/null && chmod 755 "$_mu_ef.tmp.$$" 2>/dev/null \
+                && mv -f "$_mu_ef.tmp.$$" "$_mu_ef" 2>/dev/null || rm -f "$_mu_ef.tmp.$$" 2>/dev/null || true
+        done
     fi
 
     # 8b. Optional OTA system.sqsh + one-time WeRead AOT acceleration pack (non-fatal)

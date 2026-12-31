@@ -60,15 +60,17 @@ vp_fb_find() {
     return 1
 }
 vp_sc() { echo $(( $1 * VP_W / 1272 )); }
-vp_r() { "$VP_FB" -q -b -B "$5" -k "top=$2,left=$1,width=$3,height=$4" >/dev/null 2>&1 || true; }   # x y w h BLACK|WHITE
+vp_r() { [ -n "${VP_NODRAW:-}" ] && return 0; "$VP_FB" -q -b -B "$5" -k "top=$2,left=$1,width=$3,height=$4" >/dev/null 2>&1 || true; }   # x y w h BLACK|WHITE
 # x y w h px font fg bg center(0/1) text：先用背景色清掉这块，再写字（可以多行）
 vp_t() {
     vp_r "$1" "$2" "$3" "$4" "$8"
     [ -n "${10:-}" ] && [ -n "$6" ] || return 0
+    [ -n "${VP_NODRAW:-}" ] && return 0
     m=; [ "$9" = 1 ] && m=-m
     "$VP_FB" -q -b $m -C "$7" -B "$8" -O -t "regular=$6,px=$5,top=$2,bottom=$((VP_H - $2 - $4)),left=$1,right=$((VP_W - $1 - $3))" "${10}" >/dev/null 2>&1 || true
 }
 vp_ref() { # x y w h [waveform]：局部刷新（不闪）
+    [ -n "${VP_NODRAW:-}" ] && return 0
     VP_REF=$((VP_REF + 1))
     "$VP_FB" -q -W "${5:-GL16}" -s "top=$2,left=$1,width=$3,height=$4" >/dev/null 2>&1 || true
 }
@@ -137,9 +139,40 @@ vp_stepbox() {
     VP_CELLS=-1; VP_PCT=-1; VP_DL1=; VP_DL2=
 }
 # 整屏画一次（第一次出现 / 步骤变了而画面可能被别人盖掉时）：闪刷一次
+# 整屏画面的缓存（调用方设了 VP_CACHE_DIR 才用；现在只有“正在恢复 Kindle 界面”那一屏）：一整屏要启动几十次 fbink、每次都加载
+# 中文字体，PW3 真机上约 10 秒，而且正赶上 Kindle 的框架在冷启动（单核）。内容固定的一屏第一次画完把帧缓冲原样存下来，以后
+# 一模一样的一屏（文字、步骤、字体、屏幕尺寸 / 位深 / 方向都相同）直接写回去、只刷新一次。只在 8 位灰度、不超过 8 MB 的帧缓冲上用
+# （就是这些慢的老机型）；存不下、读不回、对不上都照旧一笔一笔画。最多留 4 份。
+vp_cache_key() {
+    VP_CKEY=
+    [ -n "${VP_CACHE_DIR:-}" ] || return 1
+    _vc_fb=${VP_FBDEV:-/dev/fb0}; _vc_sys=${VP_FBSYS:-/sys/class/graphics/fb0}
+    [ -e "$_vc_fb" ] || return 1
+    _vc_bpp=; read -r _vc_bpp 2>/dev/null < $_vc_sys/bits_per_pixel
+    [ "$_vc_bpp" = 8 ] || return 1
+    _vc_geo="$(cat $_vc_sys/virtual_size $_vc_sys/rotate $_vc_sys/stride 2>/dev/null | tr '\n' ' ')"
+    VP_CKEY=$( { echo "v1 $_vc_bpp $_vc_geo"; set | grep -E '^(VP_|G_)' | grep -v -E '^(VP_T0|VP_LASTDRAW|VP_LASTST|VP_ST0|VP_REF|VP_TICK|VP_STATUS|VP_KV|VP_CKEY|VP_NODRAW|VP_ON|VP_CACHE_HIT|VP_CACHE_DIR|VP_CELLS|VP_PCT|VP_DL1|VP_DL2|VP_L1|VP_L2)='; } 2>/dev/null | md5sum 2>/dev/null | cut -c1-16)
+    [ -n "$VP_CKEY" ]
+}
+vp_cache_save() {
+    [ -n "${VP_CKEY:-}" ] && mkdir -p "$VP_CACHE_DIR" 2>/dev/null || return 0
+    _vc_f=$VP_CACHE_DIR/$VP_CKEY.fb
+    cat "${VP_FBDEV:-/dev/fb0}" > "$_vc_f.t" 2>/dev/null
+    _vc_n=$(wc -c < "$_vc_f.t" 2>/dev/null)
+    if [ "${_vc_n:-0}" -gt 0 ] 2>/dev/null && [ "$_vc_n" -le 8388608 ] 2>/dev/null; then mv -f "$_vc_f.t" "$_vc_f" 2>/dev/null
+    else rm -f "$_vc_f.t"; return 0; fi
+    for _vc_o in $(ls -t "$VP_CACHE_DIR"/*.fb 2>/dev/null | tail -n +5); do rm -f "$_vc_o"; done
+    vp_log "progress: screen cached ($VP_CKEY, $_vc_n bytes)"
+    return 0
+}
 vp_screen() {
     [ "$VP_MODE" = fb ] || return 0
     vp_geom
+    VP_CACHE_HIT=
+    if vp_cache_key && [ -s "$VP_CACHE_DIR/$VP_CKEY.fb" ]; then
+        # 画过一模一样的一屏：照常走一遍（只更新状态，不调 fbink），再把存下的帧缓冲写回去
+        VP_NODRAW=1; VP_CACHE_HIT=1
+    fi
     vp_r 0 0 "$VP_W" "$VP_H" WHITE
     vp_frame $G_M $G_HY $G_BW $G_HH 1
     in_=$(vp_sc 34)
@@ -159,11 +192,21 @@ vp_screen() {
     fi
     [ -n "$VP_FOOT" ] && vp_t $G_M $fy $G_BW $(vp_sc 90) $(vp_sc 26) "$VP_FZR" BLACK WHITE 1 "$VP_FOOT"
     VP_REF=$((VP_REF + 1))
+    if [ -n "$VP_CACHE_HIT" ]; then
+        VP_NODRAW=
+        if ! cat "$VP_CACHE_DIR/$VP_CKEY.fb" > "${VP_FBDEV:-/dev/fb0}" 2>/dev/null; then
+            # 写不回去：这份不要了，照旧一笔一笔画
+            rm -f "$VP_CACHE_DIR/$VP_CKEY.fb"; VP_CACHE_HIT=; _vc_dir=$VP_CACHE_DIR; VP_CACHE_DIR=; vp_screen; VP_CACHE_DIR=$_vc_dir; return 0
+        fi
+        vp_log "progress: screen from cache ($VP_CKEY)"
+    fi
     if ! "$VP_FB" -q -f -s >/dev/null 2>&1; then
         # 刷新被驱动拒绝（Scribe：FBInk 不认识这台机器，MTK 驱动不收它的刷新）：退回 eips
         VP_MODE=eips; vp_log "progress: fbink refresh rejected, eips fallback"; vp_eips_all; return 0
     fi
     VP_ON=1; VP_LASTDRAW=$(vp_now)
+    [ -z "$VP_CACHE_HIT" ] && [ -n "${VP_CKEY:-}" ] && vp_cache_save
+    return 0
 }
 # ---- eips 退路：几行字（每行先补空格盖掉上一次的字） ----
 vp_eips() { command -v eips >/dev/null 2>&1 && { eips 1 "$1" "$(printf '%-46s' "$2")" >/dev/null 2>&1 || true; }; return 0; }
@@ -297,7 +340,7 @@ vp_watch() {
     wp=$1; wf=$2; wt=${3:-0}; wl2=${4:-}; wo=${5:-}; rp=; rfd=; tries=0
     while kill -0 "$wp" 2>/dev/null; do
         pos=
-        if [ -n "$wo" ]; then pos=$( { wc -c < "$wf"; } 2>/dev/null | tr -d " ")
+        if [ -n "$wo" ]; then pos=$(stat -Lc %s "$wf" 2>/dev/null || wc -c < "$wf" 2>/dev/null | tr -d " ")
         else
             [ -n "$rp" ] && [ ! -e /proc/$rp/fdinfo/$rfd ] && rp=     # 读文件的进程换了（tar 的 gzip 子进程之类）：重新找
             if [ -z "$rp" ] && [ $tries -lt 60 ]; then

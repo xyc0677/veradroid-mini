@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.veradroid.mini"
-    android:versionCode="23"
-    android:versionName="0.3.10">
+    android:versionCode="49"
+    android:versionName="0.3.23">
 
     <uses-sdk
         android:minSdkVersion="25"
@@ -12,8 +12,15 @@
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <uses-permission android:name="android.permission.REAL_GET_TASKS" />
     <uses-permission android:name="android.permission.GET_TASKS" />
+    <!-- 时间电量小窗里的 Wi-Fi 图标（#719） -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!-- 点屏幕两侧翻页只在阅读页生效（ReaderWatch，#645）：登记任务栈监听要这个权限（平台签名才给） -->
+    <uses-permission android:name="android.permission.MANAGE_ACTIVITY_STACKS" />
+    <!-- 翻页键落空时滚列表（#196）：要滚时才打开自己的无障碍服务，闲了关掉（平台签名才给） -->
+    <uses-permission android:name="android.permission.WRITE_SECURE_SETTINGS" />
 
     <application
+        android:name=".MiniApp"
         android:label="VeraDroid Mini"
         android:allowBackup="false"
         android:supportsRtl="false"
@@ -58,10 +65,49 @@
             android:directBootAware="true"
             android:exported="true" />
 
+        <!-- 锁屏密码（#395）：设了密码才常驻，看着 /dev/kfb/ctl/act.lock 盖锁屏。别人启动它只会“设了密码就锁上”，所以可以导出（宿主用 am 补叫） -->
+        <service
+            android:name=".PinLockService"
+            android:directBootAware="true"
+            android:exported="true" />
+
         <service
             android:name=".StatusOverlayService"
             android:directBootAware="true"
             android:exported="false" />
+
+        <!-- 横屏时别让“只竖屏”的应用把画面转回去（#542 / #310）：屏幕外的 1 像素窗口要求 NOSENSOR -->
+        <service
+            android:name=".RotLockService"
+            android:directBootAware="true"
+            android:exported="false" />
+
+        <!-- 顶部留白（#388）：宿主 overscan 让出的那一截盖白条（appprof.sh 值变了时 am startservice） -->
+        <service
+            android:name=".TopGapService"
+            android:directBootAware="true"
+            android:exported="true" />
+
+        <!-- 实体翻页键（#196）：应用没接住的翻页键（音量键）从远程音量会话收上来，交给 ScrollA11yService 滚一屏。
+             宿主写了 /dev/kfb/ctl/pagekeys=1 才开；桌面起来时拉起（KioskActivity） -->
+        <service
+            android:name=".PageKeyService"
+            android:directBootAware="true"
+            android:exported="false" />
+
+        <service
+            android:name=".ScrollA11yService"
+            android:label="VeraDroid Mini"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE"
+            android:directBootAware="true"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/scroll_a11y" />
+        </service>
 
     </application>
 </manifest>

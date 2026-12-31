@@ -19,6 +19,7 @@ host_run() { # 场景脚本（在子 shell 里跑，能用 tick / touch_now 等�
         rd_up()   { read -r u _ < $W/clk; echo $u; }
         rd_wall() { read -r _ w < $W/clk; echo $w; }
         rd_mtime() { [ -e "$1" ] && cat "$1.mt" 2>/dev/null || echo 0; }
+        rd_clock() { RD_UP=$(rd_up); RD_WALL=$(rd_wall); RD_TOUCH=$(rd_mtime $X/lasttouch); _i=$(rd_mtime $W/lastinput); [ "$_i" -gt "$RD_TOUCH" ] && RD_TOUCH=$_i; return 0; }   # 假时钟；真的 rd_clock 在 fork_cut3_test.sh 里测
         adv()  { read -r u w < $W/clk; echo "$((u + $1)) $((w + $1))" > $W/clk; }        # 醒着过了 $1 秒
         susp() { read -r u w < $W/clk; echo "$((u + $1)) $((w + $1))" > $W/clk; }       # 休眠了 $1 秒（uptime 含休眠）
         touch_now() { : > $X/lasttouch; rd_wall > $X/lasttouch.mt; }

@@ -18,11 +18,11 @@ LDLIBS := $(FBINK_LIB) -lm
 TARGET := vdminipanel
 SRC := vdminipanel.c
 
-.PHONY: all clean check-idiv
+.PHONY: all clean check-idiv test
 
 all: $(TARGET)
 
-$(TARGET): $(SRC)
+$(TARGET): $(SRC) touchmap.h panelcfg.h
 	$(CC) $(CFLAGS) -o $@ $(SRC) $(LDFLAGS) $(LDLIBS)
 	$(STRIP) --strip-debug $@
 
@@ -31,5 +31,13 @@ check-idiv: $(TARGET)
 	echo "IDIV_COUNT=$$cnt"; \
 	test "$$cnt" -eq 0
 
+# 本地（电脑上）跑极速面板触摸换算（#385）与配置步进解析（#490）测试，用本机编译器
+HOSTCC ?= cc
+test:
+	$(HOSTCC) -std=gnu99 -Wall -Wextra -Werror -o touchmap_test touchmap_test.c
+	./touchmap_test
+	$(HOSTCC) -std=gnu99 -Wall -Wextra -Werror -o panelcfg_test panelcfg_test.c
+	./panelcfg_test
+
 clean:
-	rm -f $(TARGET)
+	rm -f $(TARGET) touchmap_test panelcfg_test

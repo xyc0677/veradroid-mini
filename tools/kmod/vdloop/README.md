@@ -40,10 +40,12 @@ losetup -d /dev/loopd0            # LOOP_CLR_FD：卸下（还挂着文件系统
 
 ## 宿主
 
-`host/boot/lib/common.sh vdloop_mount`：`$VD/state/loop-kmod` 里是 1（或环境变量 `LOOP_KMOD=1`）时，`loop_mount`
+**默认开**（3.0 / 4.1 从 0.4.58，3.10 从 0.4.59）。`$VD/state/loop-kmod` 写 0（或环境变量 `LOOP_KMOD=0`，优先）关掉。
+
+`host/boot/lib/common.sh vdloop_mount`：没关掉时，`loop_mount`
 先 insmod `boot/kmod/extra/<uname -r>/[<套件>/]vdloop.ko`、挂上镜像（自动试模式 2，`LOOP_KMOD_DIRECT=0` 只用模式 1），
-失败就照旧走普通 loop。挂了 vdloop 却连续两次没开到 boot completed（`state/loop-kmod.pending`，afterboot 清）就自动关掉开关。
-默认关。
+失败就照旧走普通 loop。挂了 vdloop 却连续两次没开到 boot completed（`state/loop-kmod.pending`，afterboot 清）就自动关掉开关（写 0）。
+模块不卸载：更新启动包后要重启 Kindle 才换成新的。
 
 ## 编译
 
@@ -90,3 +92,55 @@ PW3 / KV / KT3 的 vfat 数据区在分区上不按页对齐，模式 2 首尾�
 修法：3.14 以前（3.0 / 3.10）快速路径发下去的是克隆（`__bio_clone`，私有 bio_set），克隆完成后再结束原 bio，原 bio 一字不动
 （3.x 的 device-mapper 也是这样）。4.1 仍原地改写（bvec 不可变）。`loopdio_on`（memory.sh）跳过 loopdN（它本来就没有 dio 开关，
 只是会打一行误导的 “loop dio: system image (loopd0) direct”）。
+
+## 2026-12-22：离线包独有的 7 个 4.1.15 套件，attach 失败的原因
+
+- 用户诊断（12-10 以后，3.x / 4.1 真机）：系统盘普遍在模式 2，sqsh 在系统盘里走模式 1，没有挂起记录。唯一拿不到模块的是
+  PW4 5.17.1（`#1 SMP PREEMPT Sun Oct 6 01:20:36 UTC 2024`）：它的 binder 套件 `pw4-5171003` 只在离线包的 `$VD/kmod` 里，
+  vdloop 只给 OTA 的 `boot/kmod` 套件编过。离线包独有的 7 个套件（ko3 / kt4 / pw4 的 5161001、5171003，oa2-5162）现在也有
+  vdloop.ko（按设备 CRC 表挑的现成构建），uname-v 存在 `offline-sets/`；`vdloop_ko` 也在 `$VD/kmod/<uname -r>/<套件>/uname-v` 里找。
+- 一位 PW4 用户诊断里 “attach …system.sqsh failed” 后面只跟着很早以前的 loopd0 日志：那次失败内核没打日志。现在每条拒绝路径
+  （设备忙、打不开、不是普通文件、大小不是 4 KB 整数倍）都打一行原因。那次的系统盘损坏（ext4_mb_generate_buddy）发生在
+  vdloop 加载之前、普通 loop 挂着的时候，不是 vdloop 造成的。
+- `build-vdloop.sh` 加了 `SERIAL=1 CPUS=1`：build host 上有门禁时逐个小编译。
+
+## 2026-12-23：仓库这版 kmod 的整机验证（`test/ldfull.sh`，6 台模拟器）
+
+测试包 = 0.4.114 启动包，只把 `boot/kmod` 换成仓库的。每台：开机完成 → 系统盘和 system.sqsh 走 vdloop（都是模式 2）→ 写入、丢缓存读回 →
+回 Kindle → 再进来、再写再读 → 停止 → 确认内存里的模块是仓库这版（只有这版在拒绝挂载时打 `cannot open`）→ fsck → 普通 loop 读回 → 内核日志无报错。
+
+| 模拟器 | 模块目录 | 写入量 | 结果 |
+|---|---|---|---|
+| tpl-pw3-5162 | 3.0.35 通用 | 128 MB | 全过 |
+| tpl-kt3-51621 | kt3-5162 | 128 MB | 全过；vdloop 挂着时整机重启后核对 23/23，Android 开着时整机重启后 16/16（关掉 vdloop 对照也是 16/16） |
+| tpl-pw4-5181 | pw4-5181 | 128 MB | 全过 |
+| tpl-oa2-5162 | oa2-5162 | 96 MB | 全过 |
+| ko3-5171-nas | ko3-5171003 | 64 MB | 全过（第二次；第一次中途整机重启，见下） |
+| kt4-5171-nas | kt4-5171003 | 64 MB | 全过（第二次；第一次写入超过脚本的 300 秒时限） |
+
+二进制和上面相同、没有单独开机的目录：kt4-5181；ko3-5151、ko3-5161001；pw4 / kt4 的 5135、5151、5161001 和 pw4-5171003。
+其余 15 个目录这轮没有对应的模拟器整机结果。
+
+看日志时容易误判的：
+- 模拟器里 Kindle 的 `framework_setup` 会失败，满 3 次系统自己整机重启（KO3 上在加载 vdloop 之前就开始失败）。脚本定时清计数文件。
+- 异常重启后 `e2fsck -fn` 的文件数、块数是超级块里没更新的旧值（KT3 显示 54，实际约 361：碎片率 74.1% = 40/54，40/361 = 11.1%）；
+  这时只读 loop 挂不上是因为日志要回放。可写挂一次再核对。
+- 闲置的 Kindle 会休眠，SSH 断开不等于卡死，看串口有没有 `PM: Entering mem sleep`。
+
+### 2026-12-23 补测（run10 - run13，一次一台）
+
+| 模拟器 | 模块目录 | 结果 |
+|---|---|---|
+| tpl-ko3-5182 | ko3-5182 | 全过（96 MB，13/13）。前两次读写校验 0/12 是测试的问题：这台用户盘只有 135 MB 空闲，跑的时候被写满，放在用户盘上的校验清单是 0 字节。清单挪到 /var/local 后通过 |
+| pw4-5124 | pw4-5124 | 全过（64 MB，9/9） |
+| kt4-5125 | kt4-5125 | 全过，跑了三次（64 MB 9/9 两次，32 MB 5/5 一次） |
+| oa2-5112 | oa2-5112（和 oa2-5121 同一个二进制） | 全过，两次（64 MB，9/9） |
+| oa2-5124 | oa2-5124（和 oa2-5123 同一个二进制） | 全过（64 MB，9/9） |
+| pw4-51012、oa2-595、oa2-5103 | | 没跑到：这三个模拟器镜像自己开不了机（缺 DHA key 文件，filesystems_keys 失败，循环重启约 100 次），重试没用 |
+
+到此 31 个目录里整机开过或和开过的是同一个二进制的有 23 个。剩下 8 个没有能开机的模拟器：
+pw4-51012、oa2-595 / oa2-51011、oa2-5102、pw4-5121 / kt4-5121、kv-565、pw2-5451。
+
+没查清的一件事（和 vdloop 无关的可能性大，但没做关掉 vdloop 的对照）：KT3 / PW4 / KT4 的模拟器上“回 Kindle”每次都是 Android 整个退出，
+PW3 / OA2 / KO3 是冻结。回 Kindle 前 settings_load 的结果两边一样（RETURN_MODE=freeze、单应用、kindle_ui=stop、mini_freeze_return_ok 成立、
+信号冻结），所以不是设置决定的；退出后 veradroid.log 里找不到 “return to kindle requested” 这一行。脚本现在会在这一步打出这些明细。

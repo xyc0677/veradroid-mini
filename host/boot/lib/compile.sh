@@ -30,16 +30,24 @@ CST=$X/ctl/compile.status
 CLOG=$SYS/data/.vd-compile.log     # 结果记录（包 过滤器 秒数 结果），也用来避免对同一个安装反复失败重试
 
 # 当前这个安装（/data/app/<包>-N）的 odex 用的编译过滤器；没有 odex 时输出空
-odex_filter() { # pkg
+# 当前这个安装的 odex 的 OAT 头里某个键的值（compiler-filter / pic / has-patch-info）；没有 odex 时输出空
+odex_key() { # pkg key
     for d in $SYS/data/app/$(app_dir "$1"); do
         [ -d "$d" ] || continue
         for o in "$d"/oat/arm/base.odex "$d"/oat/arm64/base.odex; do
             [ -f "$o" ] || continue
             # OAT 头在 ELF 的 oatdata 段开头（PW6 / KT6 的 7.1 镜像实测在 0x1000），key-value 区是 \0 分隔的字符串对
-            dd if="$o" bs=4096 count=4 2>/dev/null | tr '\0' '\n' 2>/dev/null | sed -n '/^compiler-filter$/{n;p;q;}'
+            dd if="$o" bs=4096 count=4 2>/dev/null | tr '\0' '\n' 2>/dev/null | sed -n "/^$2\$/{n;p;q;}"
             return 0
         done
     done
+}
+odex_filter() { odex_key "$1" compiler-filter; }
+# kOatNeedsRelocation（启动镜像换了随机地址）的原因说明：7.1 只给带重定位信息（has-patch-info=true）的 odex 做 patchoat，
+# 宿主本机编的都不带，只能整个重编（完整版 #469：日志写“relocating”，实际微信读书整包重编 164 s）。这次编出来的是位置无关代码
+# （compile_flags），以后启动镜像再换地址也不用重编。
+compile_reloc_why() { # pkg status
+    case "$2" in *NeedsRelocation) echo ": its odex has no patch information (has-patch-info=$(odex_key "$1" has-patch-info), pic=$(odex_key "$1" pic)), Android cannot relocate it with patchoat" ;; esac
 }
 # 当前安装的代码目录（/data/app/<包>-N 的 N），用来区分“同一个安装编译失败过”和“已经更新成新版本”
 # 有两个目录时（安装 / 更新途中 Android 被停、Kindle 重启，旧的 <包>-1 没删掉：a PW6 emulator 2026-11-20）用 packages.xml 里的 codePath，
@@ -146,12 +154,44 @@ compile_pkg_mode() { # pkg mode
     [ "$2" = speed ] && compile_big "$1" || { echo "$2"; return 0; }
     if compile_has_profile "$1" && ! compile_timed_out "$1" speed-profile; then echo speed-profile; else echo interpret-only; fi
 }
+# 云端预编译已经装好（完整版 b71dcb20 移植）：和 aot_fetch_pkg（slim.sh）开头的快速跳过同一个判断——安装目录 -1 / -2，
+# oat/arm/base.odex 的过滤器是 speed / everything，或 speed-profile / space 且 base.art 不空。那边遇到这种情况直接当编好了，
+# 这里也就不该再排队：以前 compile_done_filter 不认 speed-profile（目标 speed 时），云端 speed-profile 包装好以后照样排进来 ->
+# compile_lock_worth 认为值得锁 -> 锁屏编译回桌面、force-stop 微信读书 -> aot_fetch_pkg 当场说已经是了 -> 0.2 秒后撤锁。
+# APP_AOT_CLOUD=0 时照旧本地编；stale / force 不经过这里（compile_needed 里绕开）。
+compile_aot_done() { # pkg
+    [ "${APP_AOT_CLOUD:-1}" = 0 ] && return 1
+    [ -f "$W/compile.nocode.$1" ] && return 1      # Android 说这份代码用不了（stale 检查记下的），照旧排队
+    cad_d=$(app_dir "$1") || return 1
+    case "$cad_d" in *-1|*-2) ;; *) return 1 ;; esac
+    cad_o=$SYS/data/app/$cad_d/oat/arm
+    [ -f "$cad_o/base.odex" ] || return 1
+    case "$(dd if="$cad_o/base.odex" bs=4096 count=4 2>/dev/null | tr '\0' '\n' 2>/dev/null | sed -n '/^compiler-filter$/{n;p;q;}')" in
+        speed|everything) return 0 ;;
+        speed-profile|space) [ -s "$cad_o/base.art" ] && return 0 ;;
+    esac
+    return 1
+}
+# COMPILE_HOT_ONLY=1（256 MB 机型：PW2 / KT2）：只编微信读书，而且只编热点方法。使用记录（primary.prof）攒到 COMPILE_HOT_MIN_B 才值得
+# 锁一次屏：刚装好时只有启动用的几 KB，编了等于没编。以前超时过的不再试——不能退到全量，全量的代码会挤掉本来就不够的文件缓存。
+compile_hot_ready() { # pkg
+    case "$1" in com.tencent.weread.eink|com.tencent.weread) ;; *) return 1 ;; esac
+    compile_timed_out "$1" speed-profile && return 1
+    for chr_f in "$SYS/data/misc/profiles/cur/0/$1/primary.prof" "$SYS/data/misc/profiles/ref/$1/primary.prof"; do
+        [ -f "$chr_f" ] || continue
+        chr_n=$(wc -c < "$chr_f" 2>/dev/null | tr -d ' ')
+        [ "${chr_n:-0}" -ge "${COMPILE_HOT_MIN_B:-8192}" ] 2>/dev/null && return 0
+    done
+    return 1
+}
 # 这个包要不要编（$2=force 时只要装着就编；stale 绕过 odex_filter 检查，但仍尊重同版本的 crash / fail 上限）
 compile_needed() { # pkg [force|stale]
     app_dir "$1" >/dev/null || return 1
     [ "$2" = force ] && return 0
+    [ "${COMPILE_HOT_ONLY:-0}" != 1 ] || compile_hot_ready "$1" || return 1
     cn_m=$(compile_pkg_mode "$1" "$(compile_mode)")
     [ "$2" = stale ] || { compile_done_filter "$(odex_filter "$1")" "$cn_m" && return 1; }
+    [ "$2" = stale ] || ! compile_aot_done "$1" || return 1
     # 同一个安装 dex2oat 崩溃过（如加固包）或失败过两次就不再自动试（命令 compile <包> 仍然会强制编）
     grep -q "^$1 $(app_dir "$1") crash" $CLOG 2>/dev/null && return 1
     nf=$(grep -c "^$1 $(app_dir "$1") fail" $CLOG 2>/dev/null); [ "${nf:-0}" -ge 2 ] && return 1
@@ -216,7 +256,7 @@ compile_scan() { # 所有还没编好的数据区应用排队
             grep -q "^$p\$" $W/compile.stale 2>/dev/null && continue
             echo "$p" >> $W/compile.stale
             compile_needed "$p" stale || continue
-            t "compile: $p compiled code not usable ($st), $( [ "$st" = NeedsRelocation ] && echo relocating || echo recompiling)"
+            t "compile: $p compiled code not usable ($st), recompiling$(compile_reloc_why "$p" "$st")"
             compile_enqueue "$p" stale
         done
         [ -s $CQ ] && compile_kick
@@ -229,7 +269,7 @@ compile_scan() { # 所有还没编好的数据区应用排队
         compile_needed "$p" stale || continue
         # 记下 Android 给的真实状态（kOatBootImageOutOfDate / kOatDexOutOfDate / kOatNeedsRelocation / invalid）：
         # KO3 用户诊断里 8 次启动有 3 次所有应用都被重编（约 10 分钟），原因要靠这个分清（编译被返回 Kindle 打断？启动镜像真的变了？）
-        t "compile: $p compiled code not usable (${st:-?}, runs interpreted), recompiling"
+        t "compile: $p compiled code not usable (${st:-?}, runs interpreted), recompiling$(compile_reloc_why "$p" "$st")"
         : > $W/compile.nocode.$p      # 现在就没有能用的编译代码：在用着也可以编（compile_nocode）
         compile_enqueue "$p" stale
     done
@@ -383,7 +423,9 @@ compile_app_running() { # pkg
     car_u=$(compile_app_uid "$1"); [ -n "$car_u" ] || return 1
     # 经 cat 读：busybox awk 打不开一个文件（进程在 glob 展开后、awk 读到它之前退出了）就整个退出、END 不跑，
     # 排在后面的应用进程根本没被看到 → 误判“没在跑”，编译开了又被停，一分钟一次反复（PW5 用户诊断 2026-11-21）。cat 跳过读不到的接着读。
-    cat /proc/[0-9]*/status 2>/dev/null | awk -v u="$car_u" '/^Uid:/ { if ($2 == u) { f = 1; exit } } END { exit !f }'
+    # 顺手记下是哪个进程（CAR_NAME，日志里用）：以前只知道“有一个”，锁屏编译时每十几秒被拉起一次的到底是谁一直没查到
+    CAR_NAME=$(cat /proc/[0-9]*/status 2>/dev/null | awk -v u="$car_u" '/^Name:/ { n = $2 } /^Uid:/ { if ($2 == u) { print n; exit } }')
+    [ -n "$CAR_NAME" ]
 }
 # 队列里只剩在跑的应用（不在前台）：用户空闲、等了 COMPILE_RUNNING_WAIT_S（默认 600）秒以后，请 Android 结束它可以安全结束的
 # 进程（am kill：只杀后台 / 缓存进程，不碰前台和正在被用的服务），每个包 10 分钟最多一次。结束不了就继续等，不强编。
@@ -410,8 +452,18 @@ compile_fgstop_recent() { # pkg
     [ "$(compile_idle_s)" -lt "${COMPILE_FGSTOP_IDLE_S:-120}" ]
 }
 compile_idle_s() {
-    l=$(stat -c %Y $W/lastinput 2>/dev/null) || { echo 999999; return 0; }
-    d=$(( $(date +%s) - l )); [ $d -lt 0 ] && d=0; echo $d
+    # 同时看 $W/lastinput（action.sh poke）和 $X/lasttouch（veradroid-input 每次落指/翻页），取较新的有效时间戳
+    _cis_l=0
+    for _cis_f in "$W/lastinput" "$X/lasttouch"; do
+        [ -e "$_cis_f" ] || continue
+        _cis_m=$(stat -c %Y "$_cis_f" 2>/dev/null || stat -f %m "$_cis_f" 2>/dev/null || echo 0)
+        case "$_cis_m" in ''|*[!0-9]*) continue ;; esac
+        [ "$_cis_m" -gt "$_cis_l" ] && _cis_l=$_cis_m
+    done
+    [ "$_cis_l" -gt 0 ] || { echo 999999; return 0; }
+    _cis_d=$(( $(date +%s) - _cis_l ))
+    [ "$_cis_d" -lt 0 ] && _cis_d=0
+    echo "$_cis_d"
 }
 compile_user_active() { [ -z "${CLK:-}" ] && [ "$(compile_idle_s)" -lt "${COMPILE_IDLE_S:-300}" ]; }   # 锁屏编译（CLK）时没人能用
 compile_single_core() { [ "${CPU_CORES:-2}" -le 1 ] 2>/dev/null; }
@@ -429,6 +481,15 @@ compile_mem_ok() { [ "$(mem_avail_mb)" -ge "$(compile_mem_need)" ]; }
 # 编着的时候用户在用、可用内存掉到这以下：停掉，等空闲再编
 compile_active_abort_mb() { if lowmem_ram; then echo ${COMPILE_ACTIVE_ABORT_MB_LOW:-100}; else echo ${COMPILE_ACTIVE_ABORT_MB:-200}; fi; }
 # 判断 dex2oat / patchoat 是否属于本次预编译（绝不碰用户 pm install 的 /data/app/vmdl*.tmp/）
+# 看护循环里用的带记忆的版本：一个编译进程编的是哪个应用不会变，认出来一次就记住（compile_babysit 开头清空）。
+# compile_match_pid 每次要给它打开的每个文件起一个 readlink，再加 tr / sed / head，看护循环 2 秒一轮、一轮调好几次
+# （走查 0.4.125：PW5 锁屏编译 60 秒 956 个进程，看护约 541 个，大头在这里）。只记“是”，“不是”的每次重认。
+compile_match_cached() { # pid pkg
+    case "${CMC_YES:- }" in *" $1:$2 "*) return 0 ;; esac
+    compile_match_pid "$1" "$2" || return 1
+    CMC_YES="${CMC_YES:- }$1:$2 "
+    return 0
+}
 compile_match_pid() { # pid [pkg]
     cmp_s=$( { tr '\0' '\n' < /proc/"$1"/cmdline; for cmp_fd in /proc/"$1"/fd/*; do readlink "$cmp_fd"; done; } 2>/dev/null )
     [ -n "$cmp_s" ] || return 1
@@ -463,8 +524,17 @@ compile_babysit_stop() { # 原因 包 日志
 # dex2oat 线程调成 nice 19 + IO 空闲（ionice -c3；没有 ionice 就只调 nice）。内存低到危险时直接杀掉 dex2oat：
 # 编译失败只是应用继续用解释执行，总比让 lowmemorykiller 杀前台应用或让机器换页卡死好。
 compile_light_run() { [ "${CBS_MODE:-}" = verify-at-runtime ]; }
+# 锁屏编译时应用自己又起来：日志只有进程名，不知道是谁叫起来的（OA2 / KT6 诊断：每 5 秒一次，一直到编完；没登录的模拟器重现不了）。
+# 停掉之前先把系统记的来由（界面 / 服务 / 内容提供者 / 广播）存下来，进诊断包 compile-restart.txt。每次锁屏最多记两次
+compile_restart_why() { # pkg
+    [ "${CRW_N:-0}" -lt 2 ] || return 0
+    CRW_N=$((${CRW_N:-0} + 1)); [ $CRW_N = 1 ] && : > $W/compile-restart.txt
+    { echo "== $(date '+%m-%d %H:%M:%S') $1 process=$CAR_NAME n=$CRW_N"
+      adb_sh_t 20 "dumpsys activity processes $1; dumpsys activity services $1; dumpsys activity activities | grep -E 'Hist #|mFocusedActivity'" 2>&1 | head -n 150
+    } >> $W/compile-restart.txt 2>/dev/null
+}
 compile_babysit() { # cmd 的 pid [包]
-    killed=; cbs_miss=; cbs_run=0; cbs_wait=0; cbs_seen=0; cbs_prev=$(cut -d. -f1 /proc/uptime)
+    killed=; cbs_niced=" "; CMC_YES=" "; cbs_miss=; cbs_run=0; cbs_wait=0; cbs_seen=0; cbs_prev=$(cut -d. -f1 /proc/uptime)
     # 没有能用代码的应用（compile_nocode，开始编之前判断：-f 一开始就把旧 odex 删了）：到了前台 / 起了进程也不停
     nocode=; [ -n "$2" ] && [ -f $W/compile.nocode_now ] && nocode=1
     while kill -0 "$1" 2>/dev/null; do
@@ -481,7 +551,7 @@ compile_babysit() { # cmd 的 pid [包]
         # 仅在首次观察到该包的 dex2oat/patchoat 进程后才累计 cbs_run，避免等待 mInstallLock 的时间误判为永久 timeout（Mini GH #5）
         if [ "$cbs_seen" = 0 ]; then
             for _cp in $(pgrep dex2oat 2>/dev/null) $(pgrep patchoat 2>/dev/null); do
-                if [ -z "$2" ] || compile_match_pid "$_cp" "$2"; then cbs_seen=1; break; fi
+                if [ -z "$2" ] || compile_match_cached "$_cp" "$2"; then cbs_seen=1; break; fi
             done
         fi
         if [ "$cbs_dt" -gt 0 ]; then
@@ -501,7 +571,7 @@ compile_babysit() { # cmd 的 pid [包]
         fi
         # 编着的时候这个应用起了进程（点开了 / 后台服务被拉起）：它拿到的是没写完的 odex，停掉，等它退出再编
         if [ -n "$2" ] && [ "$CLK" = "$2" ] && compile_app_running "$2"; then
-            adb_sh "am force-stop $2" >/dev/null 2>&1; t "compile: $2 was started during the locked compile, stopped it again"
+            compile_restart_why "$2"; adb_sh "am force-stop $2" >/dev/null 2>&1; t "compile: $2 was started during the locked compile (process $CAR_NAME), stopped it again"
         elif [ -n "$2" ] && [ -z "$killed" ] && [ -z "$nocode" ] && ! compile_light_run && compile_app_running "$2"; then
             compile_babysit_stop running "$2" "compile: $2 started while it was being compiled, stopping its dexopt (will finish after it exits)"
         fi
@@ -522,7 +592,7 @@ compile_babysit() { # cmd 的 pid [包]
         if [ "$cbs_run" -ge ${COMPILE_MAX_S:-540} ]; then
             cbs_k=
             for p in $(pgrep dex2oat 2>/dev/null) $(pgrep patchoat 2>/dev/null); do
-                compile_match_pid "$p" "$2" || continue
+                compile_match_cached "$p" "$2" || continue
                 kill -9 "$p" 2>/dev/null && cbs_k=1
             done
             if [ -z "$killed" ]; then
@@ -533,11 +603,15 @@ compile_babysit() { # cmd 的 pid [包]
             fi
         fi
         for p in $(pgrep dex2oat 2>/dev/null); do
-            compile_match_pid "$p" "$2" || continue
+            compile_match_cached "$p" "$2" || continue
+            # 调过的线程记下来，只处理新出现的（以前每 2 秒把每个线程重调一遍：走查 12-25 量到编译期间约 550 个进程 / 分，
+            # 在单核机器上和编译本身抢处理器）。优先级调了不会自己变回去；新线程从已经调过的线程继承，这里只是兜底。
             for tk in /proc/$p/task/*; do
                 tid=${tk##*/}
+                case "$cbs_niced" in *" $p:$tid "*) continue ;; esac
                 renice -n 19 -p "$tid" >/dev/null 2>&1
                 command -v ionice >/dev/null 2>&1 && ionice -c 3 -p "$tid" >/dev/null 2>&1
+                cbs_niced="$cbs_niced$p:$tid "
             done
             if [ "$(mem_avail_mb)" -lt "${COMPILE_ABORT_MB:-40}" ] && [ -z "$killed" ]; then
                 t "compile: memory critically low ($(mem_avail_mb) MB available), aborting dex2oat $p"
@@ -724,15 +798,34 @@ compile_props_restore() {
     fi
     return 0
 }
+# 编译期间用的 dex2oat-flags（installd 把 dalvik.vm.dex2oat-flags 按空格切开加到命令行上）：原来的再加上
+#  --no-watch-dog：关掉 dex2oat 自带的 9.5 分钟看门狗（见 compile_one）；
+#  --compile-pic：编成位置无关代码（COMPILE_PIC=0 关掉）。7.1 的 ART 判断 odex 能不能用时，位置无关的 odex 不比对启动镜像的
+#    地址（OatFileAssistant：IsPic() 时跳过 oat_data_begin / patch_delta 检查），启动镜像被清掉重新生成、换了随机地址以后它照样
+#    kOatUpToDate，不再整包重编；8.0 起应用本来就一律这样编。启动镜像的内容（校验和）变了照旧会作废重编。
+# 已有的不重复加；不能有前导空格：空参数会让 dex2oat 报 Unknown argument 直接失败（pw6-5195 实测）
+compile_flags() { # 原来的 flags -> 编译期间的 flags
+    cfl=$1
+    for cfl_o in --no-watch-dog $([ "${COMPILE_PIC:-1}" = 0 ] || echo --compile-pic); do
+        case " $cfl " in *" $cfl_o "*) ;; *) cfl=${cfl:+$cfl }$cfl_o ;; esac
+    done
+    printf '%s' "$cfl"
+}
+# 没人在用时几个线程：空 = 系统默认（全部核）。小内存机型以前也只用一个；12-28 在 474 MB 的 pw5 模拟器上编微信读书（space）各测：
+# 1 线程 522 秒、2 线程 337 秒，内存峰值（匿名 + 换出）都是 176 MB。256 MB 机型没测过，仍用一个
+compile_threads_free() {
+    lowmem_ram || return 0
+    if [ "${_mt:-0}" -ge 400000 ] 2>/dev/null && [ "${CPU_CORES:-2}" -ge 2 ] 2>/dev/null; then echo 2; else echo 1; fi
+}
 compile_one() { # pkg mode force
     pkg=$1; mode=$2
     dir=$(app_dir "$pkg") || return 1
     rm -f $W/compile.abort
     # dex2oat 线程数：只有充电 + 空闲（不在用）时用系统默认（最快）；用户在用或用电池时单线程（内存峰值低很多、
-    # 不和前台抢 CPU）；512 MB 机型一律单线程。COMPILE_THREADS 可以强制指定。编完恢复。
+    # 不和前台抢 CPU）；512 MB 机型平时一律单线程。COMPILE_THREADS 可以强制指定。编完恢复。
     thr=${COMPILE_THREADS:-}
     if [ -z "$thr" ]; then
-        if [ -n "$CLK" ]; then lowmem_ram && thr=1     # 锁屏编译：没人在用，用全部线程尽快编完（512 MB 机型仍单线程，省内存）
+        if [ -n "$CLK" ]; then thr=$(compile_threads_free)     # 锁屏编译：没人在用
         elif lowmem_ram || compile_user_active || ! compile_charging; then thr=1; fi
     fi
     othr=$(adb_sh "getprop dalvik.vm.dex2oat-threads" 2>/dev/null | tr -d '\r\n')
@@ -742,9 +835,8 @@ compile_one() { # pkg mode force
     # 编译期间关掉它，超时由 compile_babysit 自己管。
     oflags=$(adb_sh "getprop dalvik.vm.dex2oat-flags" 2>/dev/null | tr -d '\r\n')
     [ -f $W/compile.orig_flags ] || printf '%s' "$oflags" > $W/compile.orig_flags
-    # 不能有前导空格：installd 按空格切参数，空参数会让 dex2oat 报 Unknown argument 直接失败（pw6-5195 实测）
-    case "$oflags" in *--no-watch-dog*) ;; '') adb_sh "setprop dalvik.vm.dex2oat-flags --no-watch-dog" >/dev/null 2>&1 ;;
-        *) adb_sh "setprop dalvik.vm.dex2oat-flags '$oflags --no-watch-dog'" >/dev/null 2>&1 ;; esac
+    nflags=$(compile_flags "$oflags")
+    [ "$nflags" = "$oflags" ] || adb_sh "setprop dalvik.vm.dex2oat-flags '$nflags'" >/dev/null 2>&1
     s=$(cut -d. -f1 /proc/uptime)
     cs_ts=$(date +%s)
     if compile_nocode "$pkg"; then : > $W/compile.nocode_now; else rm -f $W/compile.nocode_now; fi
@@ -772,7 +864,7 @@ compile_one() { # pkg mode force
     elif [ -n "$f" ] && grep -q Success $W/compile.out; then r=capped
     else r=fail; fi
     [ "$r" = fail ] && compile_dex2oat_crashed "$cs_ts" $W/compile.out "$rc" && r=crash
-    case "$oflags" in *--no-watch-dog*) ;; *) adb_sh "setprop dalvik.vm.dex2oat-flags '$oflags'" >/dev/null 2>&1 ;; esac
+    [ "$nflags" = "$oflags" ] || case "$oflags" in *--no-watch-dog*) ;; *) adb_sh "setprop dalvik.vm.dex2oat-flags '$oflags'" >/dev/null 2>&1 ;; esac
     rm -f $W/compile.orig_flags
     # 失败时 installd 已经删掉了原来的 odex（pw6-5195 实测：interpret-only 的 odex 没了，应用只能从 apk 里边校验边解释）。
     # 马上（用原来的 dex2oat 参数，线程数仍按上面限制：kt6-5192 上不限时这一步 dex2oat 峰值 150 MB）补一个 interpret-only，
@@ -885,7 +977,7 @@ compile_lock_write() { # KEY=value...（stage start est msg）
         chmod 644 $X/ctl/.compile.lockui.$$ && mv -f $X/ctl/.compile.lockui.$$ $X/ctl/compile.lockui
 }
 compile_lock_begin() { # pkg：盖上锁屏、结束微信读书
-    CLK=$1
+    CLK=$1; CRW_N=0
     compile_lock_write stage=wait "start=$(date +%s)" "msg=马上开始" "pkg=$1"
     adb_sh "am startservice -n com.veradroid.mini/.CompileLockService" >/dev/null 2>&1
     # 回到桌面（Kiosk 看到锁就不再打开微信读书），再结束它：编的时候它不能有进程，否则拿到的是半截的代码

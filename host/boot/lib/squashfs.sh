@@ -269,6 +269,8 @@ sqsh_mount() {
 
 sqsh_umount() {
     for _mp in \
+        "$R/system/framework/oat/arm/services.odex" \
+        "$R/system/framework/services.jar" \
         "$R/system/framework/arm" \
         "$R/system/build.prop" \
         "$R/system/usr/keylayout" \

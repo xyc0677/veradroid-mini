@@ -36,6 +36,9 @@ public class KioskActivity extends Activity {
         setContentView(blank);
         // 阅读时的时间 / 电量小窗（设置开着才起；开机时桌面先起来，这里是它最早能起的地方）
         if (StatusOverlayService.enabled()) StatusOverlayService.send(this, StatusOverlayService.ACTION_SHOW);
+        TopGapService.sync(this);   // 顶部留白（#388）：宿主已经让了就盖上白条
+        RotLockService.sync(this);  // 横屏（90 / 270）时锁住屏幕本来的方向，应用不能把画面转回竖屏（#542 / #310）
+        PageKeyService.sync(this);  // 实体翻页键在书架 / 浮窗里滚列表（#196）：有翻页键才起
         tryLaunchNow(true);
     }
 
@@ -56,6 +59,8 @@ public class KioskActivity extends Activity {
 
     private void tryLaunchNow(boolean allowPrompt) {
         if (mLaunched) return;
+        // 锁屏密码（#395）：设了密码而这次开机还没输对过，先盖上锁屏再打开微信读书（锁屏在所有应用窗口之上）
+        try { PinLockService.ensure(this); } catch (Throwable ignored) { }
         // 微信读书正在预编译（宿主 COMPILE_LOCK）：先不打开它，盖上锁屏；编完锁屏服务会再叫一次桌面
         if (CompileLockService.locked()) {
             CompileLockService.start(this);
@@ -135,6 +140,8 @@ public class KioskActivity extends Activity {
 
         try {
             Intent launch = getPackageManager().getLaunchIntentForPackage(pkg);
+            // 刚装好、编好的代码还没放进去：交给提示页等一会儿（它最多等 90 秒）
+            if (launch != null && allowPrompt && new java.io.File("/dev/kfb/ctl/installing.apk").exists()) launch = null;
             if (launch != null) {
                 launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
                         | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED

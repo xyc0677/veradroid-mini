@@ -47,6 +47,13 @@ kmod_binder_possible() {
     kbp=$(kmod_dir) || return 1
     [ -f "$kbp/binder.ko" ] || [ -f "$kbp/binder-compatbrk.ko" ]
 }
+# kmod_zram_lz4_late：模块不会卸载，改成 ZRAM_LZ4=1 时如果只有 LZO 的那份已经加载着，要等 Kindle 重启才换得上；写一行日志，免得以为已经在用
+kmod_zram_lz4_late() {
+    [ "${ZRAM_LZ4:-0}" = 1 ] || return 0
+    case "$(uname -r)" in 3.*) ;; *) return 0 ;; esac
+    grep -qw lz4 "${KZL_ALG:-/sys/block/zram0/comp_algorithm}" 2>/dev/null || t "kmod: zram is already loaded without lz4, ZRAM_LZ4=1 takes effect after a Kindle restart"
+    return 0
+}
 kmod_load() {
     d=$(kmod_dir) || {
         if [ -d $VD/kmod/$(uname -r) ] || [ -d $VD/boot/kmod/$(uname -r) ]; then t "kmod: no modules for this kernel build ($(uname -v))"
@@ -60,6 +67,7 @@ kmod_load() {
             if [ $m = binder ] && [ "$(cat /sys/module/binder/refcnt 2>/dev/null)" = 0 ] && rmmod binder 2>>$LOG; then
                 t "kmod: unloaded an idle binder module (loaded before this start) to load this package's own"
             else
+                [ $m = zram ] && kmod_zram_lz4_late
                 continue
             fi
         fi

@@ -248,10 +248,46 @@ cmd_status() {
     _fam=$(detect_family); _mod=$(detect_model); _ver=$(local_build)
     _run="stopped"
     [ -f "$W/pid" ] && kill -0 "$(cat "$W/pid" 2>/dev/null)" 2>/dev/null && _run="running"
+    [ -f "$W/frozen" ] && _run="frozen"
+    # 回到 Kindle 默认是冻结：Android 和系统盘都还在，插电脑前要先「完全退出」（#462）
+    case "$_run" in running|frozen) say "Android 在后台（${_run}），系统盘挂着：插电脑前先点「完全退出 VeraDroid Mini」" \
+        "Android is $_run: tap 'Exit VeraDroid Mini completely' before plugging in USB" ;; esac
     _coex="none"
     [ -d "$MAINLINE_VD" ] || [ -f "$BASE_US/veradroid.img" ] && _coex="mainline-present"
     say "VeraDroid Mini 状态 | 机型: $_mod ($_fam) | 版本: $_ver | 容器: $_run | 主线共存: $_coex" \
         "Mini Status | model=$_mod($_fam) ver=$_ver state=$_run coex=$_coex"
+}
+
+# --- 完全退出（插电脑前点一下，#462）---
+# 装了 VeraDroid-Mini 插件就用它的 stop.sh（拷到 tmpfs 再跑、防连点、Kindle 原生提示能不能插电脑），
+# 没装就自己跑 $VD/boot/stop.sh：cd /、带停止原因，最多等 MGR_STOP_WAIT 秒，stop.sh 卡住时 KUAL 界面不一直挂着。
+cmd_stop() {
+    _ks=${MGR_KUAL_STOP:-/mnt/us/extensions/VeraDroid-Mini/stop.sh}
+    if [ -f "$_ks" ]; then
+        exec /bin/sh "$_ks"
+    fi
+    _sp=$(cat "$W/pid" 2>/dev/null)
+    if ! { [ -f "$W/frozen" ] || { [ -n "$_sp" ] && kill -0 "$_sp" 2>/dev/null; } || grep -q " $SYS " /proc/mounts 2>/dev/null; }; then
+        say "VeraDroid Mini 没有在运行，可以直接插电脑" "VeraDroid Mini is not running: safe to plug in USB"
+        return 0
+    fi
+    [ -f "$VD/boot/stop.sh" ] || { say "没找到 $VD/boot/stop.sh：请重启 Kindle 后再插电脑" "stop.sh missing: reboot before plugging in USB"; return 1; }
+    say "正在完全退出 VeraDroid Mini（一般 10~40 秒）..." "Exiting VeraDroid Mini..."
+    mkdir -p "$W" 2>/dev/null || true
+    # 日志写不了也要照常退出：以前重定向失败时 stop.sh 根本没跑，却照样提示“可以插电脑了”
+    _sl=/tmp/veradroid-mini-stop.log; ( : >> "$_sl" ) 2>/dev/null || _sl=/dev/null
+    ( cd / && VD_STOP_REASON='mini manager stop' sh "$VD/boot/stop.sh" >>"$_sl" 2>&1 ) </dev/null >/dev/null 2>&1 &
+    _st_pid=$!; _st_i=0
+    while [ $_st_i -lt "${MGR_STOP_WAIT:-180}" ] && kill -0 "$_st_pid" 2>/dev/null; do sleep 1; _st_i=$((_st_i + 1)); done
+    if kill -0 "$_st_pid" 2>/dev/null; then
+        say "退出还没做完（已等 ${_st_i} 秒），会在后台接着做；先别插电脑，过一两分钟点「查看状态」" "Still exiting: wait a minute before plugging in USB"
+        return 1
+    fi
+    if grep -q " $SYS " /proc/mounts 2>/dev/null || { [ -n "$_sp" ] && kill -0 "$_sp" 2>/dev/null; }; then
+        say "没能完全退出：请重启 Kindle 后再插电脑（经过记在 /tmp/veradroid-mini-stop.log）" "Exit incomplete: reboot before plugging in USB"
+        return 1
+    fi
+    say "已完全退出，可以插电脑了" "VeraDroid Mini exited: safe to plug in USB"
 }
 
 # --- 2. Install (retain user data) ---
@@ -337,20 +373,43 @@ cmd_check_update() {
 }
 
 # --- 5. Update (OTA) ---
+# 启动包里有书库更新程序（boot/library-update.sh，#571）就交给它：它看运行状态（运行中不更新、正在退出就等）、拿安装锁、
+# 更新期间不进屏保、把进度和结果用中文画在屏幕上，没在运行时更新完会卸掉系统盘。
+# 以前这里直接调 mini_update_run：common.sh 挂上的系统盘更新完一直挂着（之后插电脑，用户存储卸不下来），屏幕上也不显示结果。
+# 老版本没有那个程序时走原来的办法，补上卸系统盘和结果提示。
 cmd_update() {
-    say "正在检查并执行 VeraDroid Mini 在线更新..." "Running Mini online OTA update..."
+    _lu=${MGR_LIB_UPDATE:-$VD/boot/library-update.sh}
     if [ "$DRY_RUN" = 1 ]; then
-        echo "[DRY_RUN] update: would invoke mini_update_run via $MINI_LATEST_MIRROR"
+        if [ -f "$_lu" ]; then echo "[DRY_RUN] update: would run $_lu"
+        else echo "[DRY_RUN] update: would invoke mini_update_run via $MINI_LATEST_MIRROR"; fi
         return 0
     fi
+    if [ -f "$_lu" ] && sh -n "$_lu" 2>/dev/null; then
+        VD=$VD sh "$_lu" </dev/null
+        return $?
+    fi
+    say "正在检查并执行 VeraDroid Mini 在线更新..." "Running Mini online OTA update..."
     if [ -r "$VD/boot/lib/mini-update.sh" ]; then
-        # Source common helpers if available and run built-in OTA
+        _up=$(cat "$W/pid" 2>/dev/null); _live=
+        { [ -n "$_up" ] && kill -0 "$_up" 2>/dev/null; } && _live=1
+        grep -q " $SYS " "${MGR_MOUNTS:-/proc/mounts}" 2>/dev/null && _live=1     # 本来就挂着的不动
+        _old=$(local_build)
         (
             [ -r "$VD/boot/lib/common.sh" ] && . "$VD/boot/lib/common.sh"
             . "$VD/boot/lib/mini-update.sh"
-            mini_update_run
+            mini_update_run; _rc=$?
+            [ -n "$_live" ] || { command -v storage_umount >/dev/null 2>&1 && storage_umount >/dev/null 2>&1; }
+            exit $_rc
         )
-        return $?
+        _rc=$?; _new=$(local_build)
+        if [ "$_rc" != 0 ]; then
+            say "VeraDroid Mini 在线更新没有成功（现在的版本 $_new），可以稍后再试一次" "Mini update failed (now $_new), try again later"
+        elif [ "$_old" != "$_new" ]; then
+            say "VeraDroid Mini 更新完成：$_old → $_new" "Mini updated: $_old -> $_new"
+        else
+            say "VeraDroid Mini 没有更新：已经是最新版本，或另一次更新正在进行（现在的版本 $_new）" "Mini not updated: already up to date or another update is running ($_new)"
+        fi
+        return $_rc
     fi
     cmd_install
 }
@@ -385,7 +444,7 @@ cmd_uninstall() {
     if [ -f "$VD/boot/uninstall.sh" ]; then
         # 卸载器会删掉 $VD（连同它自己）：先拷到 /tmp 再跑（同 KUAL / 书库的卸载入口）
         cp -f "$VD/boot/uninstall.sh" /tmp/vd-mini-uninstall.$$.sh 2>/dev/null || true
-        ( cd / && sh /tmp/vd-mini-uninstall.$$.sh </dev/null ); _un_rc=$?
+        ( cd / && VD_UN_HOME=0 sh /tmp/vd-mini-uninstall.$$.sh </dev/null ); _un_rc=$?
         rm -f /tmp/vd-mini-uninstall.$$.sh
         # 以卸载器退出码为准。退出码 0 而系统盘镜像还在，是它故意留的（空间不够把书拷出来 / 镜像还被占着）：
         # 以前这里也报“没做完、再点一次”，第二次 boot/ 已经没了，走下面的旧方式把镜像连书一起删掉（2026-12-17 审查）
@@ -418,7 +477,7 @@ cmd_uninstall() {
             done
             rmdir "$VD" 2>/dev/null || true
         fi
-        rm -f "$US_ROOT/documents/VeraDroid-Mini.sh" "$US_ROOT/documents/VeraDroid-Mini-Install.sh" 2>/dev/null || true
+        rm -f "$US_ROOT/documents/VeraDroid-Mini.sh" "$US_ROOT/documents/VeraDroid-Mini-Update.sh" "$US_ROOT/documents/VeraDroid-Mini-Install.sh" 2>/dev/null || true
         rm -rf "$SYS" "$W" "$US_ROOT/extensions/VeraDroid-Mini" "$US_ROOT/extensions/veradroid-mini-manager" 2>/dev/null || true
     fi
     # 不管走哪条卸载路径：把旧版本留下的 wifid enable=0 交还 Kindle（否则卸载后原系统 Wi-Fi 仍打不开）
@@ -531,7 +590,7 @@ cmd_diagnose() {
         fi
         [ -f "$W/wifi.sleepoff" ] && echo "  [WARN] 残留 $W/wifi.sleepoff"
         [ -f "$W/wifi.useroff" ] && echo "  [INFO] 存在 $W/wifi.useroff"
-        echo "  时区: $(date +%Z%z 2>/dev/null) / $(cat /var/local/system/tz 2>/dev/null || echo n/a)"
+        echo "  时区: $(date +%Z%z 2>/dev/null) / $(tail -n 1 /var/local/system/tz 2>/dev/null | LC_ALL=C tr -cd 'A-Za-z0-9+:/_<>,.-' | cut -c1-40)"   # 选过时区后是二进制文件，只有最后一行是文字
         if [ "${DIAG_SKIP_NET:-0}" != 1 ] && command -v curl >/dev/null 2>&1; then
             for _h in https://veradroid.wenjin.jp/static/mini-latest.json https://veradroid.wenjin.jp/status; do
                 _lat=$(curl -o /dev/null -sS -w 'http=%{http_code} total=%{time_total}s' --connect-timeout 5 --max-time 8 "$_h" 2>/dev/null || echo "unreachable")
@@ -573,8 +632,11 @@ cmd_diagnose() {
         echo "[10] 近期异常统计 (OOM / ANR / FATAL / EROFS)"
         _vlog="$VD/logs/veradroid.log"
         [ -f "$_vlog" ] || _vlog="$SYS/veradroid.log"
+        [ -f "$_vlog" ] || _vlog="$VD/logs/veradroid-last.log"     # Mini 已退出：停止时留下的那份
         if [ -r "$_vlog" ]; then
             echo "  veradroid.log: OOM=$(grep -ciE 'out of memory|oom' "$_vlog" 2>/dev/null || true) ANR=$(grep -ci 'ANR' "$_vlog" 2>/dev/null || true) FATAL=$(grep -ci 'FATAL' "$_vlog" 2>/dev/null || true) EROFS=$(grep -ci 'read-only file system|EROFS' "$_vlog" 2>/dev/null || true)"
+            # 反复安装 / 预编译、闪退看这几行就知道停在哪一步（#745）
+            grep -aE 'compile: |aot: |after_boot: (preinstall|install)|rescan_apks|single app|started|restart|died|killed' "$_vlog" 2>/dev/null | tail -n 40 | cut -c1-200 | sed 's/^/    /'
         else
             echo "  veradroid.log: 未找到"
         fi
@@ -599,8 +661,10 @@ cmd_upload_log() {
     mkdir -p "$_tmp"
     cp -f "$DIAG_REPORT" "$_tmp/mini-diag-report.txt" 2>/dev/null || true
     [ -r "$VD/logs/install.log" ] && tail -c 262144 "$VD/logs/install.log" > "$_tmp/install.log" 2>/dev/null || true
+    # KUAL 插件 / 管理器每点一次的记录（#411）
+    for _kl in "$US_ROOT/veradroid-mini-kual.log" /tmp/veradroid-mini-kual.log; do [ -r "$_kl" ] && tail -c 32768 "$_kl" >> "$_tmp/kual.log" 2>/dev/null || true; done
     df -Pm > "$_tmp/df-m.txt" 2>/dev/null || true
-    for _lf in "$VD/logs/veradroid.log" "$VD/logs/veradroid.log.1" "$VD/logs/veradroid.log.prev" "$SYS/veradroid.log" "$W/epd.log" "$W/input.log"; do
+    for _lf in "$VD/logs/veradroid.log" "$VD/logs/veradroid.log.1" "$VD/logs/veradroid.log.prev" "$SYS/veradroid.log" "$VD/logs/veradroid-last.log" "$W/epd.log" "$W/input.log"; do
         [ -f "$_lf" ] && cp -f "$_lf" "$_tmp/$(basename "$_lf")" 2>/dev/null || true
     done
     # Strictly privacy-safe configs only (NO books, NO Wi-Fi PSKs, NO WeRead cookies/accounts)
@@ -757,6 +821,7 @@ VeraDroid Mini 统一管理工具 (veradroid-mini-manager.sh)
   --yes, -y        跳过“点两次”确认
   --diagnose       深度诊断并生成 /mnt/us/veradroid-mini-diag-report.txt
   --upload-log     隐私安全打包上传诊断日志并显示诊断编号
+  --stop           完全退出 Android、卸下系统盘（插电脑前点一下）
   --optimize       一键修复权限/清理临时文件/重置Wi-Fi与屏保/同步字体/拉取云端AOT
   --help           显示本帮助
 无参数在终端运行时进入交互菜单。
@@ -776,6 +841,7 @@ interactive_menu() {
         printf '8. 一键优化与修复 (--optimize)\n'
         printf '9. 卸载，书和账号保留 (--uninstall)\n'
         printf 'a. 彻底卸载，全删 (--uninstall-all)\n'
+        printf 's. 完全退出，插电脑前用 (--stop)\n'
         printf '0. 退出\n'
         printf '请选择 [0-9]: '
         read -r _ch || break
@@ -790,6 +856,7 @@ interactive_menu() {
             8) cmd_optimize ;;
             9) cmd_uninstall ;;
             a|A) cmd_uninstall_all ;;
+            s|S) cmd_stop ;;
             0|q|Q) break ;;
             *) printf '无效选项: %s\n' "$_ch" ;;
         esac
@@ -813,6 +880,7 @@ case "${1:-}" in
     --diagnose)      cmd_diagnose ;;
     --upload-log)    cmd_upload_log ;;
     --optimize)      cmd_optimize ;;
+    --stop)          cmd_stop ;;
     --help|-h)       show_help ;;
     "")
         if [ -t 0 ]; then interactive_menu; else cmd_status; fi ;;

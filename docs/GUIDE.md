@@ -80,6 +80,13 @@
   ```
   卸载后将低版本 APK 放入 `veradroid-mini-apks/` 重启即可。
 
+### 5. 锁屏密码（4–6 位数字）
+在控制条里点“更多 - 锁屏密码”可以开启、修改、关闭（修改和关闭都要先输入当前密码）。开启后，从 Kindle 屏保醒来、从原生 Kindle 回到 Mini、Mini 重新启动以后，都要先输对密码才能看到微信读书。
+- 连续输错 5 次要等 30 秒，之后每再错一次等待时间翻倍，最多 1 小时；输对清零。
+- 锁屏上的“回到 Kindle”不需要密码；Kindle 自带的锁屏密码 / 家长控制不受影响。
+- 密码只以加盐哈希保存在 Mini 自己的私有目录里，不会出现在日志和诊断包中。
+- **忘了密码**：点“回到 Kindle”，用 USB 连电脑，在 Kindle 存储的 `veradroid-mini` 文件夹里放一个名为 `reset-pin.txt` 的文件（内容随意），再进入 Mini（或从屏保醒来）即清除；装了 KUAL 的也可以点 **`VeraDroid Mini → 清除 Android 锁屏密码`**。
+
 ---
 
 ## 五、进阶：开启「开机直进微信读书」（Direct-Boot）
@@ -95,7 +102,7 @@ sh /mnt/base-us/veradroid-mini/direct-boot/enable-direct-boot.sh
 
 ### 如何临时回到原生 Kindle？
 - 在 `MiniPanel` 中点击 **「返回原生 Kindle」**（或运行 `sh /mnt/base-us/veradroid-mini/direct-boot/return-kindle.sh`），系统会自动写入一次性的 `boot-kindle-once` 标记并拉起原生 Kindle 书架；
-- 连接电脑传书（USB 存储模式）时，先切回原生 Kindle 即可正常识别盘符。
+- 连接电脑传书（USB 存储模式）时，先切回原生 Kindle 即可正常识别盘符。装了 KUAL 的也可以先点 **`VeraDroid Mini → 完全退出 VeraDroid Mini`**（运行中、已回到 Kindle 都能用），屏幕提示“已完全退出，可以放心插电脑”后再插线。
 
 ### 彻底关闭 Direct-Boot（恢复默认开机进原生 Kindle）
 ```sh

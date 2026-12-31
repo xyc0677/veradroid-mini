@@ -9,6 +9,9 @@ int vd_lz4_allowed;
 module_param_named(vd_lz4, vd_lz4_allowed, int, 0444);
 MODULE_PARM_DESC(vd_lz4, "offer lz4 in comp_algorithm (default 0: lzo only, like the stock driver)");
 
+/* 2: word-wise unaligned access + a table sized for one page (the first build read and wrote byte by byte) */
+MODULE_INFO(vd_lz4_build, "2");
+
 ssize_t vd_comp_algorithm_show(int init_done, char *buf)
 {
 	if (!vd_lz4_allowed)

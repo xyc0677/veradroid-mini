@@ -20,6 +20,8 @@ public class InstallPromptActivity extends Activity {
     private static final long POLL_INTERVAL_MS = 2000L;
     private static final String INSTALLING_FLAG_PATH = "/dev/kfb/ctl/installing.apk";
     private static final String STAGING_APK_PATH = "/data/local/tmp/vdinst.apk";
+    /** 宿主写的：上一次没装上的原因（afterboot.sh inst_err），一行。 */
+    private static final String INSTALL_ERR_PATH = "/dev/kfb/ctl/install.err";
 
     private final Handler mHandler = new Handler(Looper.getMainLooper());
     private String mTargetPkg;
@@ -133,6 +135,7 @@ public class InstallPromptActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        TapZones.cover("install", true);
         mHandler.removeCallbacks(mPollRunnable);
         if (!updateState()) {
             mHandler.postDelayed(mPollRunnable, POLL_INTERVAL_MS);
@@ -141,6 +144,7 @@ public class InstallPromptActivity extends Activity {
 
     @Override
     protected void onPause() {
+        TapZones.cover("install", false);
         mHandler.removeCallbacks(mPollRunnable);
         super.onPause();
     }
@@ -159,15 +163,39 @@ public class InstallPromptActivity extends Activity {
         return pkg;
     }
 
+    private static String installError() {
+        java.io.BufferedReader r = null;
+        try {
+            r = new java.io.BufferedReader(new java.io.InputStreamReader(new java.io.FileInputStream(INSTALL_ERR_PATH), "UTF-8"));
+            String s = r.readLine();
+            return s == null || s.trim().isEmpty() ? null : s.trim();
+        } catch (Exception e) {
+            return null;
+        } finally {
+            if (r != null) try { r.close(); } catch (Exception ignored) { }
+        }
+    }
+
     private boolean isInstallingInBackground() {
         return new File(INSTALLING_FLAG_PATH).exists()
                 || new File(STAGING_APK_PATH).exists();
+    }
+
+    /** 装好以后，宿主还要把编好的代码放进去才清掉“正在安装”标记：等它（最多 90 秒），不然第一次用全程是没编译的代码。 */
+    private static final long SEED_WAIT_MS = 90000L;
+    private long mReadyAt;
+
+    static boolean waitForSeed(long readyAt, long now, boolean flag) {
+        return flag && readyAt > 0 && now >= readyAt && now - readyAt < SEED_WAIT_MS;
     }
 
     private boolean tryLaunchTarget() {
         try {
             Intent launch = getPackageManager().getLaunchIntentForPackage(mTargetPkg);
             if (launch != null) {
+                long now = android.os.SystemClock.elapsedRealtime();
+                if (mReadyAt == 0) mReadyAt = now;
+                if (waitForSeed(mReadyAt, now, new File(INSTALLING_FLAG_PATH).exists())) return false;
                 launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
                         | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED
                         | Intent.FLAG_ACTIVITY_NO_ANIMATION);
@@ -192,6 +220,9 @@ public class InstallPromptActivity extends Activity {
             if (installing) {
                 mHeadingView.setText("正在安装微信读书...");
                 mBodyView.setText("已检测到微信读书安装包，正在后台自动安装与编译优化（老机型首次约需 1–3 分钟）。安装完成后将自动进入阅读界面，请耐心等待，切勿断电或重启。");
+            } else if (installError() != null) {
+                mHeadingView.setText("微信读书没有装上");
+                mBodyView.setText("原因：" + installError() + "\n\n要换安装包，把新的 APK 放入 Kindle 的 veradroid-mini/apks 文件夹，再点「重新检测」。");
             } else {
                 mHeadingView.setText("未检测到微信读书安装包");
                 mBodyView.setText("请通过 USB 将微信读书 APK 放入 Kindle 的 veradroid-mini/apks 或 veradroid-mini-apks 文件夹后点「重新检测」，或通过控制面板安装。");

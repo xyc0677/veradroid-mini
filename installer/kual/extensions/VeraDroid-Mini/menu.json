@@ -4,10 +4,13 @@
       "name": "VeraDroid Mini",
       "priority": 1,
       "items": [
-        { "name": "安装 / 更新 VeraDroid Mini", "priority": 1, "action": "/bin/sh", "params": "/mnt/us/extensions/VeraDroid-Mini/install.sh", "exitmenu": true },
-        { "name": "启动 VeraDroid Mini", "priority": 2, "action": "/bin/sh", "params": "/mnt/us/extensions/VeraDroid-Mini/start.sh", "exitmenu": true },
-        { "name": "一键排障并上传日志", "priority": 3, "action": "/bin/sh", "params": "/mnt/us/extensions/VeraDroid-Mini/repair.sh", "exitmenu": true },
-        { "name": "卸载 VeraDroid Mini（点两次，微信读书数据一起删）", "priority": 4, "action": "/bin/sh", "params": "/mnt/us/extensions/VeraDroid-Mini/uninstall.sh", "exitmenu": true }
+        { "name": "启动 VeraDroid Mini", "priority": 1, "action": "/bin/sh", "params": "/mnt/us/extensions/VeraDroid-Mini/start.sh", "exitmenu": true },
+        { "name": "在线更新到最新版（只下载变了的部分）", "priority": 2, "action": "/bin/sh", "params": "/mnt/us/extensions/VeraDroid-Mini/update.sh", "exitmenu": true },
+        { "name": "完全退出 VeraDroid Mini（插电脑前点一下）", "priority": 3, "action": "/bin/sh", "params": "/mnt/us/extensions/VeraDroid-Mini/stop.sh", "exitmenu": true },
+        { "name": "一键排障并上传日志", "priority": 4, "action": "/bin/sh", "params": "/mnt/us/extensions/VeraDroid-Mini/repair.sh", "exitmenu": true },
+        { "name": "安装 / 重装 VeraDroid Mini（保留数据）", "priority": 5, "action": "/bin/sh", "params": "/mnt/us/extensions/VeraDroid-Mini/install.sh", "exitmenu": true },
+        { "name": "清除 Android 锁屏密码（忘了密码时用）", "priority": 6, "action": "/bin/sh", "params": "/mnt/us/extensions/VeraDroid-Mini/clear-pin.sh", "exitmenu": true },
+        { "name": "卸载 VeraDroid Mini（点两次，微信读书数据一起删）", "priority": 7, "action": "/bin/sh", "params": "/mnt/us/extensions/VeraDroid-Mini/uninstall.sh", "exitmenu": true }
       ]
     }
   ]

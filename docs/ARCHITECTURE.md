@@ -25,6 +25,26 @@ VeraDroid Mini is a **100% standalone, single-app Micro-AOSP runtime** for Kindl
 | Page cache + zram0 compressed backing | ~80–120 MB | Absorbs cold pages & ART dex/vdex spikes |
 | **Total Peak Working Set** | **~445–512 MB** | Comfortably fits in 512 MB with `zram0` + `128 MB` disk swap fallback |
 
+### 512 MB: Kindle UI parked, not stopped (`KINDLE_UI=park`, perf/kui-freeze)
+
+On 512 MB devices (`> KUI_PARK_MIN_KB`, default 350000 kB) with a memory cgroup, `KINDLE_UI=auto` now resolves to **park**
+instead of stop: the Java framework (`cvm`) keeps running (powerd must be able to query it), the library app is SIGSTOPped,
+and both plus `pillowd` go into the memory cgroup `vdkui` (swappiness 100, soft limit 0). Once zram is on, the group is
+squeezed once to 16 MB resident; the rest lives compressed in zram. Returning to Kindle only moves them back and resumes them.
+
+PW5 emulator (pw5-51621, 512 MB, WeRead in front), Mini 0.4.x boot scripts:
+
+| | stop (before) | park (after) |
+| --- | ---: | ---: |
+| return to Kindle -> library app answers | 161 / 182 / 214 s | 6.8 / 7.7 / 10.2 s |
+| return -> KPP_HOME requested | — | 10.7 / 11.7 s |
+| MemAvailable, Android in front | 294–302 MB | 238–250 MB |
+| zram RAM / swap used, Android in front | 21–26 MB / 80–87 MB | 59–61 MB / 182–193 MB |
+| power key -> screenSaver (Android in front) | 0.3 s | 1.9–4.2 s |
+| OOM / LMK kills | 0 | 0 |
+
+`KUI_PARK=0` (or `KINDLE_UI=stop`) restores the old behaviour; 256 MB devices always stop.
+
 ### 256 MB Extreme Mode (KPW2 / Early 256 MB Devices)
 
 When total RAM is `<= 350 MB`, `KINDLE_UI=auto` automatically activates **256 MB Extreme Mode**:

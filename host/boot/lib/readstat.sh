@@ -11,6 +11,31 @@
 rd_up() { cut -d. -f1 /proc/uptime; }
 rd_wall() { date +%s; }
 rd_mtime() { stat -c %Y "$1" 2>/dev/null || echo 0; }
+# 一轮要的三个数一次取齐，只起一个进程（以前 cut、date、两次 stat 各起一个，再加几层子 shell，一轮 6 个）：
+# RD_UP = 开机到现在的秒数（内建读 /proc/uptime）；RD_WALL = 现在的墙上时间（在 tmpfs 上碰一下 $W/rd.now，取它的修改时间）；
+# RD_TOUCH = 最近一次摸屏 / 按键的时间（$X/lasttouch、$W/lastinput 里新的那个，都没有 = 0）。三个文件一次 stat。
+# stat 没给出 rd.now 的时间（很旧的 busybox 不认 -c）时退回老办法。
+rd_clock() {
+    RD_UP=; { read -r RD_UP _ < /proc/uptime; } 2>/dev/null; RD_UP=${RD_UP%%.*}
+    RD_WALL=; RD_TOUCH=0
+    true 2>/dev/null > "$W/rd.now" || :
+    set -- $(stat -c '%n %Y' "$W/rd.now" "$X/lasttouch" "$W/lastinput" 2>/dev/null)
+    while [ $# -ge 2 ]; do
+        case "$2" in
+            ''|*[!0-9]*) ;;
+            *) case "$1" in
+                   */rd.now) RD_WALL=$2 ;;
+                   *) [ "$2" -gt "$RD_TOUCH" ] && RD_TOUCH=$2 ;;
+               esac ;;
+        esac
+        shift 2
+    done
+    if [ -z "$RD_WALL" ]; then
+        RD_WALL=$(rd_wall); RD_TOUCH=$(rd_mtime $X/lasttouch); _rc_i=$(rd_mtime $W/lastinput)
+        [ "${_rc_i:-0}" -gt "${RD_TOUCH:-0}" ] 2>/dev/null && RD_TOUCH=$_rc_i
+    fi
+    return 0
+}
 rd_mirror() {
     [ -d $X ] || return 0
     tail -c 65536 $SYS/reading.log > $X/reading.log.tmp 2>/dev/null && chmod 644 $X/reading.log.tmp && mv -f $X/reading.log.tmp $X/reading.log
@@ -35,19 +60,20 @@ rd_reading() { # 现在的墙上时间
     [ -f $W/booted ] && [ ! -f $W/frozen ] && [ ! -f $W/saver_frozen ] && [ ! -f $W/restarting ] || return 1
     rr_fg=; [ -r $X/fg ] && read -r rr_fg < $X/fg 2>/dev/null
     [ -z "$rr_fg" ] || [ "$rr_fg" = "${SINGLE_APP:-com.tencent.weread.eink}" ] || return 1
-    rr_t=$(rd_mtime $X/lasttouch); rr_i=$(rd_mtime $W/lastinput); [ "$rr_i" -gt "$rr_t" ] && rr_t=$rr_i
+    rr_t=${RD_TOUCH:-0}      # rd_clock 取好的
     [ "$rr_t" -gt 0 ] && [ $(($1 - rr_t)) -le "${READ_IDLE_S:-300}" ]
 }
 rd_tick() {
     if [ -f $W/frozen ] || [ -f $W/saver_frozen ]; then rd_flush; return 0; fi   # 冻着时什么都不读，不多起进程
-    rt_now=$(rd_up); rt_wall=$(rd_wall)
+    rd_clock; rt_now=$RD_UP; rt_wall=$RD_WALL
     case "$rt_now$rt_wall" in ''|*[!0-9]*) return 0 ;; esac
     [ -f $X/reading.log ] || [ ! -f $SYS/reading.log ] || rd_mirror
     if ! rd_reading "$rt_wall"; then rd_flush; return 0; fi
-    set -- $(cat $W/rd.cur 2>/dev/null)
-    rt_s=$1; rt_n=${2:-0}
-    if [ -n "$3" ] && [ $((rt_now - $3)) -gt 0 ] && [ $((rt_now - $3)) -le 90 ]; then
-        rt_n=$((rt_n + rt_now - $3))
+    rt_s=; rt_n=; rt_p=
+    [ -r $W/rd.cur ] && { read -r rt_s rt_n rt_p _ < $W/rd.cur; } 2>/dev/null
+    rt_n=${rt_n:-0}
+    if [ -n "$rt_p" ] && [ $((rt_now - rt_p)) -gt 0 ] && [ $((rt_now - rt_p)) -le 90 ]; then
+        rt_n=$((rt_n + rt_now - rt_p))
     else
         [ -n "$rt_s" ] && rd_append "$rt_s" "$rt_n"     # 中间断过（休眠 / 卡住）：前一段收尾，这一轮重新起算
         rt_s=$rt_wall; rt_n=0

@@ -25,8 +25,11 @@ final class HostReq {
      * line 是“动词 参数”（例如 "uninstall" / "uninstall purge"）。写好请求文件并通知宿主后返回请求文件，失败返回 null。
      * 宿主读到请求就删掉它：调用方过几秒看它还在不在，就知道宿主收到没有（FIFO 是异步写的，写失败这里看不出来）。
      */
-    static File send(Context c, String line) {
-        if (c == null || line == null || line.indexOf('\n') >= 0) return null;
+    static File send(Context c, String line) { return send(c, line, null); }
+
+    /** data 是第二行（例如 wifipsk 的密码）：不进命令通道、不进日志。 */
+    static File send(Context c, String line, String data) {
+        if (c == null || line == null || line.indexOf('\n') >= 0 || (data != null && data.indexOf('\n') >= 0)) return null;
         File dir = new File(c.getFilesDir(), "hostreq");
         if (!dir.isDirectory() && !dir.mkdirs()) {
             Log.w(TAG, "HostReq: cannot create " + dir);
@@ -42,7 +45,7 @@ final class HostReq {
         boolean ok = false;
         try {
             fos = new FileOutputStream(tmp);
-            fos.write((line + "\n").getBytes(StandardCharsets.UTF_8));
+            fos.write((line + "\n" + (data == null ? "" : data + "\n")).getBytes(StandardCharsets.UTF_8));
             fos.flush();
             ok = true;
         } catch (Throwable e) {

@@ -21,6 +21,10 @@
 #
 # 状态（都在 vfat 上，系统盘卸了也在）：veradroid/state/media.conf（id= on=Books,Download decided=1）、media.want（Books=on|off 待办）、
 # media.last（上次结果）、media.plan.<目录>（迁移清单）、media.created（本次迁移新建的目标文件，核对失败时只删这些）。
+# 读小文件不起进程（看门狗一轮里七成的外部命令是 $(cat 小文件)，走查 12-25）。每个用到的文件自己带一份定义：有的库会被单独引用。
+# fis <文件> <值>：文件第一行等于这个值（代替 [ "$(cat f 2>/dev/null)" = v ]）；rd <变量> <文件>：第一行读进变量，读不了时变量为空并返回 1。
+fis() { _fi=; [ -r "$1" ] && { read -r _fi < "$1"; } 2>/dev/null; [ "$_fi" = "$2" ]; }
+rd() { eval "$1="; [ -r "$2" ] || return 1; { read -r "$1" < "$2"; } 2>/dev/null; return 0; }
 VM_TOP=${VM_TOP:-/mnt/base-us}
 VM_ROOT=${VM_ROOT:-$VM_TOP/VeraDroid-Media}
 VM_ST=$VM_TOP/veradroid/state
@@ -144,7 +148,7 @@ vm_last() { # 结果 操作 目录 搬了 留下 原因 MB
 }
 vm_progress() { # 阶段 完成 总数
     if type splash >/dev/null 2>&1; then
-        vm_pc=36; [ "${3:-0}" -gt 0 ] 2>/dev/null && vm_pc=$((20 + 60 * ${2:-0} / $3))
+        vm_pc=36     # splash 的第二个参数是字号：以前把进度换算成 20–80 传进去，字从小一路变到 80 像素（完整版走查 12-24）
         splash "VeraDroid：正在整理 $VM_CUR 里的文件（$1 ${2:-0}/${3:-0}），请不要关机" "$vm_pc" 2>/dev/null
     fi
     echo "phase=$1 dir=$VM_CUR done=${2:-0} total=${3:-0}" > "$VM_ST/media.progress" 2>/dev/null
@@ -183,7 +187,7 @@ vm_plan_awk() { # on|off
                 for (j = 1; j <= length(c); j++) if (index(ctl, substr(c, j, 1)) > 0) c = substr(c, 1, j - 1) "_" substr(c, j + 1)
                 while (c ~ /[. ]$/) c = substr(c, 1, length(c) - 1) "_"
                 if (c == "") c = "_"
-                out = out (k > 1 ? "/" : "") c
+                out = out "" (k > 1 ? "/" : "") c
             }
         }
         key = tolower(out)
@@ -502,8 +506,8 @@ media_mount() {
 media_rw() {
     [ "$VM_STYLE" = bind ] || return 0
     vm_en=$(vm_enabled); [ -n "$vm_en" ] || return 0
-    vm_p=$(cat "$W/pid" 2>/dev/null); [ -n "$vm_p" ] || return 1
-    vm_ch=; [ "$(cat "$W/mode" 2>/dev/null)" = chroot ] && vm_ch=1
+    rd vm_p "$W/pid"; [ -n "$vm_p" ] || return 1
+    vm_ch=; fis "$W/mode" chroot && vm_ch=1
     vm_pref=; [ -n "$vm_ch" ] || vm_pref=$(vd_in)
     for vm_d in $vm_en; do
         [ -f "$W/media.ok.$vm_d" ] || continue
@@ -538,7 +542,7 @@ media_verify() {
 media_guard() {
     # 不看 media.conf：vfat 掉线时它（在 vfat 上）也读不到了；只看开机时挂好的标记（tmpfs）
     ls "$W"/media.ok.* >/dev/null 2>&1 || return 0
-    vm_pref=; vm_ch=; [ "$(cat "$W/mode" 2>/dev/null)" = chroot ] && vm_ch=1
+    vm_pref=; vm_ch=; fis "$W/mode" chroot && vm_ch=1
     [ -n "$vm_ch" ] || vm_pref=$(vd_in) || return 0
     for vm_f in "$W"/media.ok.*; do
         vm_d=${vm_f##*/media.ok.}

@@ -250,7 +250,9 @@ tz_sync_live() {
 time_format_apply() {
     case "${TIME_12_24:-auto}" in
         12|24) v=$TIME_12_24 ;;
-        *) v=$(lipc-get-prop com.lab126.kppsettings timeFormat 2>/dev/null); case "$v" in 12|24) ;; *) return 0 ;; esac ;;
+        # 跟随 Kindle：问 Kindle 的设置服务。Kindle 界面被暂停 / 冻结着的时候它不回答，不限时的话 lipc 要等约 20 秒才放弃
+        # （#681，pw6 2.0.209：连着切夜间模式，日志里每次“设置已应用”都隔 21 秒，命令循环被这一句卡住）。限 2 秒，问不到就不改。
+        *) v=$(vd_timeout 2 lipc-get-prop com.lab126.kppsettings timeFormat 2>/dev/null); case "$v" in 12|24) ;; *) return 0 ;; esac ;;
     esac
     [ "$(cat $SYS/data/.vd-time1224 2>/dev/null)" = "$v" ] && return 0
     adb_sh_t 20 "settings put system time_12_24 $v" >/dev/null 2>&1 && echo "$v" > $SYS/data/.vd-time1224 && t "time format: ${v}h (${TIME_12_24:-auto})"

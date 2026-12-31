@@ -2,7 +2,7 @@
 # Name: VeraDroid Mini 排障自检
 # Author: ajie / wenjin.jp
 # DontUseFBInk
-# VD_REPAIR_REV=2026120901
+# VD_REPAIR_REV=2026122901
 #
 # Safe, non-destructive diagnostic & repair scriptlet for VeraDroid Mini.
 # 100% isolated: NEVER deletes user books, Android data, or full VeraDroid.
@@ -33,8 +33,14 @@ vd_diag_anon_id() {
 screen() {
     eips -c >/dev/null 2>&1 || true
     fb=
-    for c in "$VD/bin/fbink" "$(command -v fbink 2>/dev/null || true)" /var/local/kmc/bin/fbink /mnt/us/libkh/bin/fbink; do
-        [ -n "$c" ] && [ -x "$c" ] && "$c" -e >/dev/null 2>&1 && { fb=$c; break; }
+    # 用户存储是 noexec 挂载的（启动 Mini 时才改成可执行）：开机后还没启动过 Mini 时 $VD/bin/fbink 原地跑不了（Permission denied），
+    # 没装别的 fbink 的机器上就只剩 eips 的英文。跑不了就拷到 /var/tmp（内存盘；和管理器用同一个文件名，只留一份）再试
+    fbt=${VD_FBINK_TMP:-/var/tmp/vd-mini-mgr-fbink}
+    for c in "$fbt" "$VD/bin/fbink" "$(command -v fbink 2>/dev/null || true)" /var/local/kmc/bin/fbink /mnt/us/libkh/bin/fbink; do
+        [ -n "$c" ] && [ -x "$c" ] || continue
+        "$c" -e >/dev/null 2>&1 && { fb=$c; break; }
+        [ "$c" = "$fbt" ] && continue
+        cp -f "$c" "$fbt" 2>/dev/null && chmod 755 "$fbt" 2>/dev/null && "$fbt" -e >/dev/null 2>&1 && { fb=$fbt; break; }
     done
     ft=
     for c in /usr/java/lib/fonts/STHeitiMedium.ttf /usr/java/lib/fonts/STSongMedium.ttf /usr/java/lib/fonts/MYingHeiSMedium.ttf; do
@@ -55,6 +61,21 @@ screen "VeraDroid Mini 排障自检运行中..." \
     "正在安全停止残留容器、清理锁并收集诊断信息，请稍候..." \
     "Running VeraDroid Mini diagnostics & repair..."
 
+# 老机型（3.0 内核）的系统盘是 ext3、没有 ext4 驱动。卡死后长按重启，日志没收尾，mount -o ro,loop 会被内核拒绝（loop 设备只读，
+# 没法恢复；ext3 的 noload 在这个内核上也挂不上），最需要日志的时候一份都带不回来（12-29 KT2 诊断）。
+# loop 设备可写、文件系统只读挂：内核先把日志收尾（下次启动本来也会做）再挂上。
+_RO_LOOP=""
+ro_ext3_mount() {
+    for _rl in /dev/loop[0-9]* /dev/loop/[0-9]*; do
+        [ -b "$_rl" ] && ! losetup "$_rl" >/dev/null 2>&1 || continue
+        losetup "$_rl" "$SYSTEM_IMG" >/dev/null 2>&1 || continue
+        if mount -t ext3 -o ro "$_rl" "$_TMP_RO_MNT" >/dev/null 2>&1; then _RO_LOOP="$_rl"; return 0; fi
+        losetup -d "$_rl" >/dev/null 2>&1
+        return 1
+    done
+    return 1
+}
+
 # Capture logs BEFORE stop.sh deletes $SHM logs or unmounts $SYS.
 # If $SYS is not currently mounted, temporarily mount $SYSTEM_IMG read-only to grab logs.
 LOG_TAIL=""
@@ -67,7 +88,7 @@ elif [ -f "$SYSTEM_IMG" ]; then
     _TMP_RO_MNT=$(mktemp -d /tmp/mini-repair-sysro.XXXXXX 2>/dev/null || echo "")
     if [ -n "$_TMP_RO_MNT" ]; then
         if mount -t ext4 -o ro,loop,noload "$SYSTEM_IMG" "$_TMP_RO_MNT" >/dev/null 2>&1 \
-            || mount -o ro,loop "$SYSTEM_IMG" "$_TMP_RO_MNT" >/dev/null 2>&1; then
+            || mount -o ro,loop "$SYSTEM_IMG" "$_TMP_RO_MNT" >/dev/null 2>&1 || ro_ext3_mount; then
             _SYS_SRC="$_TMP_RO_MNT"
         else
             rmdir "$_TMP_RO_MNT" 2>/dev/null || true
@@ -95,6 +116,8 @@ if [ -n "$DIAG_STAGE" ]; then
     [ -r "$SHM/epd.log" ] && tail -c 262144 "$SHM/epd.log" > "$DIAG_STAGE/epd.log" 2>/dev/null || true
     [ -r "$VD/logs/start.log" ] && tail -c 131072 "$VD/logs/start.log" > "$DIAG_STAGE/start.log" 2>/dev/null || true
     [ -r "$VD/logs/install.log" ] && tail -c 262144 "$VD/logs/install.log" > "$DIAG_STAGE/install.log" 2>/dev/null || true
+    # KUAL 插件 / 管理器每点一次的记录（#411：KUAL 里点了就“闪退”时看脚本走到了哪一步、是不是 root、试了哪些 su）
+    for _kl in /mnt/us/veradroid-mini-kual.log /tmp/veradroid-mini-kual.log; do [ -r "$_kl" ] && tail -c 32768 "$_kl" >> "$DIAG_STAGE/kual.log" 2>/dev/null || true; done
     [ -r "$VD/state/boot-fail.log" ] && tail -c 65536 "$VD/state/boot-fail.log" > "$DIAG_STAGE/boot-fail.log" 2>/dev/null || true
     for _bs in $(ls -t "$VD/state"/boot-stall-*.txt 2>/dev/null | head -n 3); do
         [ -r "$_bs" ] && tail -c 131072 "$_bs" > "$DIAG_STAGE/$(basename "$_bs")" 2>/dev/null || true
@@ -106,7 +129,8 @@ if [ -n "$DIAG_STAGE" ]; then
         fi
     done
     # 回到 Kindle 的过程：stop.sh 自己的日志（/tmp，重启就没了）和冷启动那几步（USB 存储里，长按重启后还在；#116）
-    [ -r /tmp/veradroid-mini-stop.log ] && tail -c 131072 /tmp/veradroid-mini-stop.log > "$DIAG_STAGE/stop-run.log" 2>/dev/null || true
+    if [ -r /tmp/veradroid-mini-stop.log ]; then tail -c 131072 /tmp/veradroid-mini-stop.log > "$DIAG_STAGE/stop-run.log" 2>/dev/null || true
+    elif [ -r "$VD/logs/stop-run.log" ]; then cp "$VD/logs/stop-run.log" "$DIAG_STAGE/stop-run.log" 2>/dev/null || true; fi   # 重启过：stop.sh 存下的那份（S22）
     [ -r "$VD/logs/kindle-return.log" ] && tail -c 32768 "$VD/logs/kindle-return.log" > "$DIAG_STAGE/kindle-return.log" 2>/dev/null || true
     # 进出屏保的详细记录（锁屏后解不开时看它：powerd 每次轮询到的状态、核对补做；#192）
     for _sl in sleep.log.1 sleep.log; do [ -r "$VD/logs/$_sl" ] && tail -c 32768 "$VD/logs/$_sl" > "$DIAG_STAGE/$_sl" 2>/dev/null || true; done
@@ -128,6 +152,7 @@ fi
 # Cleanly unmount temporary read-only mount before running stop.sh
 if [ -n "$_TMP_RO_MNT" ]; then
     umount "$_TMP_RO_MNT" 2>/dev/null || umount -l "$_TMP_RO_MNT" 2>/dev/null || true
+    [ -n "$_RO_LOOP" ] && losetup -d "$_RO_LOOP" >/dev/null 2>&1
     rmdir "$_TMP_RO_MNT" 2>/dev/null || true
     _TMP_RO_MNT=""
 fi
@@ -146,19 +171,72 @@ fi
 rm -rf "$SHM" /tmp/veradroid-mini-stop.pid 2>/dev/null || true
 ACT_LOCKS="已清理 /dev/shm/veradroid-mini 残留锁"
 
+# BEGIN vd_swap_orphan
+# 系统盘被延迟卸载（umount -l）时它上面的交换文件还开着：/proc/swaps 里只剩盘内的相对路径（如 /vdswap.img），按这个路径
+# swapoff 找不到文件，没有任何进程占着盘，loop 却一直摘不掉，下次安装 / 启动报“无法挂载系统镜像”（#448/#450，KPW4 491 MB）。
+# 办法同安装器的 vd_sys_reclaim（S21）：把同一个 loop 再挂到临时目录（内核给的是同一个文件系统），从那里 swapoff，再卸掉临时目录。
+# vd_swap_orphan_off <镜像文件名> [日志命令]：只处理“路径已不存在”的交换文件、只看后备文件名是这个镜像的 loop；
+# 返回 0 = 没有剩下这样的交换文件。独立的一段（不依赖 common.sh），stop / 修复脚本里各有一份一样的（tests 里核对一致）
+vd_swap_orphan_off() {
+    so_img=$1; so_lg=${2:-:}
+    # 同一棵摘下来的树上还有嵌套 loop（S24 / #456：插 USB 时 Kindle 把整个 /mnt/base-us 摘走，system.sqsh 的 loopd1 只剩盘内相对路径
+    # /system.sqsh）：它开着系统盘里的文件（vdloop 模式 1 还直接用着系统盘的块设备），系统盘的 loop 就一直摘不掉、也没有任何进程占着。
+    # 只摘“路径已不存在”的 *.sqsh、上面没挂文件系统的（Kindle 自己的 sqsh 路径都在）。
+    for so_b in /sys/block/loop*/loop/backing_file; do
+        so_f=; read -r so_f < "$so_b" 2>/dev/null || continue
+        case "$so_f" in /*.sqsh|/*.sqsh.new) [ -e "$so_f" ] && continue ;; *) continue ;; esac
+        so_x=${so_b%/loop/backing_file}; so_x=${so_x##*/}
+        so_dv=/dev/$so_x; [ -b "$so_dv" ] || so_dv=/dev/loop/${so_x#loop}
+        grep -q "^$so_dv " /proc/mounts 2>/dev/null && continue
+        losetup -d "$so_dv" 2>/dev/null && $so_lg "swap orphan: detached nested loop $so_x ($so_f: its disk is no longer mounted)"
+    done
+    so_gone=
+    for so_s in $(awk 'NR > 1 && $2 == "file" { print $1 }' /proc/swaps 2>/dev/null); do
+        case "$so_s" in /*) [ -e "$so_s" ] || so_gone="$so_gone $so_s" ;; esac
+    done
+    [ -n "$so_gone" ] || return 0
+    $so_lg "swap orphan: swap files whose disk is no longer mounted:$so_gone"
+    so_tm=/tmp/vd-swap-orphan.$$
+    for so_b in /sys/block/loop*/loop/backing_file; do
+        [ -n "$so_gone" ] || break
+        so_f=; read -r so_f < "$so_b" 2>/dev/null || continue
+        case "$so_f" in */"$so_img") ;; *) continue ;; esac
+        so_x=${so_b%/loop/backing_file}; so_x=${so_x##*/}
+        so_dv=/dev/$so_x; [ -b "$so_dv" ] || so_dv=/dev/loop/${so_x#loop}
+        mkdir -p "$so_tm" 2>/dev/null || break
+        if ! mount "$so_dv" "$so_tm" 2>/dev/null; then rmdir "$so_tm" 2>/dev/null; $so_lg "swap orphan: cannot mount $so_dv again"; continue; fi
+        so_left=
+        for so_s in $so_gone; do
+            if [ -e "$so_tm$so_s" ] && swapoff "$so_tm$so_s" 2>/dev/null; then $so_lg "swap orphan: $so_s on $so_x ($so_f) off"
+            else so_left="$so_left $so_s"; fi
+        done
+        so_gone=$so_left
+        umount "$so_tm" 2>/dev/null || umount -l "$so_tm" 2>/dev/null || true
+        rmdir "$so_tm" 2>/dev/null || true
+    done
+    [ -z "$so_gone" ] && return 0
+    $so_lg "swap orphan: still on:$so_gone"
+    return 1
+}
+# END vd_swap_orphan
 # Ensure swapoff for vdswap.img and any mini swap file
 ACT_SWAP="无活动 Mini Swap"
 for sw in "$SYS/vdswap.img" /mnt/base-us/veradroid-mini-swap /mnt/base-us/veradroid-mini-swap.img; do
     if grep -q "$sw" /proc/swaps 2>/dev/null; then
-        swapoff "$sw" 2>/dev/null || true
-        ACT_SWAP="已关闭 $sw"
+        sync; echo 3 > /proc/sys/vm/drop_caches 2>/dev/null
+        if swapoff "$sw" 2>/dev/null; then ACT_SWAP="已关闭 $sw"; else ACT_SWAP="警告：$sw 关不掉"; fi
     fi
 done
+# 系统盘已经延迟卸载、交换文件只剩相对路径（/vdswap.img）的（#448/#450）
+_so_out=$(vd_swap_orphan_off veradroid-mini-sys.img echo 2>&1)
+case "$_so_out" in *"still on"*) ACT_SWAP="警告：系统盘上的交换文件关不掉（请重启 Kindle）" ;; *" off"*) ACT_SWAP="已关闭残留的交换文件（系统盘已卸下）" ;; esac
+[ -n "$_so_out" ] && [ -n "${DIAG_STAGE:-}" ] && printf '%s\n' "$_so_out" >> "$DIAG_STAGE/swap-orphan.log" 2>/dev/null
 
 # Ensure $SYS is unmounted cleanly & loop device detached
 ACT_UMOUNT="$SYS 未挂载"
 if grep -q " $SYS " /proc/mounts 2>/dev/null; then
-    if umount "$SYS" 2>/dev/null || umount -l "$SYS" 2>/dev/null; then
+    # 交换文件还开着时不延迟卸载：卸了它就只剩相对路径、谁也关不掉（#448/#450）；挂着的盘下次启动 / 安装还能正常关
+    if umount "$SYS" 2>/dev/null || { ! awk -v s="$SYS/" 'NR > 1 && index($1, s) == 1 { f = 1 } END { exit !f }' /proc/swaps 2>/dev/null && umount -l "$SYS" 2>/dev/null; }; then
         ACT_UMOUNT="已安全卸载 $SYS"
     else
         ACT_UMOUNT="警告：$SYS 卸载未完全成功"
@@ -217,7 +295,8 @@ elif [ -r /proc/usid ]; then
             *po8*|*prosecco*|*platpo8*|*kt7*|*kc2026*|*basic6*) MODEL=kt7 ;;
             *paloma*|*pa6*) MODEL=ks3 ;; *calvados*|*cs8*) MODEL=ksc ;; *malbec*) MODEL=pw5 ;;
             *rossini*) MODEL=kt6 ;; *cava*) MODEL=kt5 ;; *barolo*) MODEL=ks ;; *pisco*) MODEL=ks2 ;;
-            *imx7d-zelda*) if [ -e /proc/self/ns/pid ]; then MODEL=ko3; else MODEL=oa2; fi ;;
+            *imx7d-zelda*) case "$(cut -c4-6 /proc/usid 2>/dev/null)" in 11L|0WL|0WM|0WN|0WP|0WQ) _zs=ko3 ;; 0LM|0LN|0LP|0LQ|0P1|0P2|0P6|0P7|0P8|0S1|0S2|0S3|0S4|0S7|0SA) _zs=oa2 ;;
+                *) if [ -e /sys/class/backlight/lm3697-bl0 ]; then _zs=ko3; elif [ -e /sys/class/backlight/max77796-bl ]; then _zs=oa2; elif [ -e /proc/self/ns/pid ]; then _zs=ko3; else _zs=oa2; fi ;; esac; MODEL=$_zs ;;
         esac
     fi
     if [ "$MODEL" = unknown ]; then

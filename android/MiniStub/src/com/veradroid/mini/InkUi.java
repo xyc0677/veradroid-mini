@@ -27,6 +27,9 @@ import android.widget.Toast;
 final class InkUi {
     private InkUi() { }
 
+    /** 弱化按钮（危险操作）的灰色。 */
+    static final int WEAK_GRAY = 0xFF808080;
+
     static int dp(Context c, float v) { return (int) (v * c.getResources().getDisplayMetrics().density + 0.5f); }
 
     static GradientDrawable box(Context c, boolean filled, int strokeDp) {
@@ -77,11 +80,22 @@ final class InkUi {
         private boolean scroll;
         Builder scrollable() { scroll = true; return this; }
         Builder items(String[] s, int checked, OnPick p) { items = s; this.checked = checked; pick = p; return this; }
+        private View extra;
+        /** 正文下面放一个自己的控件（输入框等）；有输入框时打开就弹键盘 */
+        Builder view(View v) { extra = v; return this; }
         Builder negative(String s, Runnable r) { negative = s; negAction = r; return this; }
         Builder positive(String s, Runnable r) { positive = s; posAction = r; return this; }
+        private boolean destructive;
+        /**
+         * 危险操作（#406 卸载）：“取消”放右边、做成实心主按钮并拿默认焦点；positive（真正执行的那个）挪到左边，
+         * 白底灰框灰字弱化。顺手点右下角 / 按确认键都只会取消。
+         */
+        Builder destructive() { destructive = true; return this; }
 
+        private View defaultFocus;
         Dialog show() {
             if (a == null || a.isFinishing()) return null;
+            defaultFocus = null;
             final Dialog d = new Dialog(a);
             d.requestWindowFeature(Window.FEATURE_NO_TITLE);
             LinearLayout root = new LinearLayout(a);
@@ -116,10 +130,28 @@ final class InkUi {
                     root.addView(m);
                 }
             }
+            if (extra != null) {
+                LinearLayout.LayoutParams ep = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+                ep.topMargin = dp(a, 12);
+                root.addView(extra, ep);
+            }
             if (items != null) {
+                // 条目多（系统字体候选，#424）：放进能翻的框里，高度最多屏幕的 60%，底下的按钮不会被挤出屏幕
+                LinearLayout list = root;
+                if (items.length > 7) {
+                    list = new LinearLayout(a);
+                    list.setOrientation(LinearLayout.VERTICAL);
+                    android.widget.ScrollView sv = new android.widget.ScrollView(a);
+                    sv.setVerticalScrollBarEnabled(true);
+                    sv.setOverScrollMode(View.OVER_SCROLL_NEVER);
+                    sv.addView(list);
+                    root.addView(sv, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,
+                            (int) (a.getResources().getDisplayMetrics().heightPixels * 0.6f)));
+                }
                 for (int i = 0; i < items.length; i++) {
                     final int w = i;
-                    TextView it = text(a, (i == checked ? "●  " : "○  ") + items[i], 17, i == checked);
+                    // 选中的一行黑底白字就够了：Mini 的字体里没有 ● ○，以前显示成方框
+                    TextView it = text(a, items[i], 17, i == checked);
                     it.setPadding(dp(a, 10), dp(a, 12), dp(a, 10), dp(a, 12));
                     if (i == checked) { it.setBackgroundColor(Color.BLACK); it.setTextColor(Color.WHITE); }
                     it.setOnClickListener(new View.OnClickListener() { @Override public void onClick(View v) {
@@ -128,7 +160,7 @@ final class InkUi {
                     } });
                     LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
                     lp.topMargin = dp(a, 4);
-                    root.addView(it, lp);
+                    list.addView(it, lp);
                 }
             }
             if (negative != null || positive != null) {
@@ -136,11 +168,28 @@ final class InkUi {
                 row.setOrientation(LinearLayout.HORIZONTAL);
                 LinearLayout.LayoutParams rp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
                 rp.topMargin = dp(a, 16);
-                if (negative != null) row.addView(button(a, negative, false, d, negAction), weight());
-                if (positive != null) {
+                if (destructive && negative != null && positive != null) {
+                    TextView danger = button(a, positive, false, d, posAction);
+                    danger.setTextColor(WEAK_GRAY);
+                    danger.setTypeface(Typeface.DEFAULT);
+                    GradientDrawable g = box(a, false, 1);
+                    g.setStroke(dp(a, 1), WEAK_GRAY);
+                    danger.setBackground(g);
+                    row.addView(danger, weight());
                     LinearLayout.LayoutParams lp = weight();
-                    if (negative != null) lp.leftMargin = dp(a, 10);
-                    row.addView(button(a, positive, true, d, posAction), lp);
+                    lp.leftMargin = dp(a, 24);   // 拉开一点，别和“取消”挨着
+                    final TextView cancel = button(a, negative, true, d, negAction);
+                    cancel.setFocusable(true);
+                    cancel.setFocusableInTouchMode(true);
+                    row.addView(cancel, lp);
+                    defaultFocus = cancel;
+                } else {
+                    if (negative != null) row.addView(button(a, negative, false, d, negAction), weight());
+                    if (positive != null) {
+                        LinearLayout.LayoutParams lp = weight();
+                        if (negative != null) lp.leftMargin = dp(a, 10);
+                        row.addView(button(a, positive, true, d, posAction), lp);
+                    }
                 }
                 root.addView(row, rp);
             }
@@ -154,7 +203,10 @@ final class InkUi {
                 lp.width = Math.min(a.getResources().getDisplayMetrics().widthPixels - dp(a, 40), dp(a, 520));
                 win.setAttributes(lp);
             }
+            if (win != null && extra instanceof android.widget.EditText)
+                win.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE | WindowManager.LayoutParams.SOFT_INPUT_ADJUST_PAN);
             d.show();
+            if (defaultFocus != null) defaultFocus.requestFocus();
             return d;
         }
 
@@ -204,6 +256,47 @@ final class InkUi {
         sb.setThumbOffset(dp(c, 2));
         sb.setMinimumHeight(dp(c, 34));
         sb.setPadding(dp(c, 12), dp(c, 8), dp(c, 12), dp(c, 8));
+        sb.setSplitTrack(false);
+        sb.setBackground(null);
+    }
+
+    /**
+     * #430 面板用的细滑条：4dp 黑框细轨道、黑色进度，拖块 18×26dp 白底黑框。
+     * 只是画得细，能点能拖的高度还是 44dp（setMinimumHeight + 上下留白）。
+     */
+    static void styleSlimSeekBar(Context c, SeekBar sb) {
+        int h = dp(c, 6);
+        GradientDrawable track = new GradientDrawable();
+        track.setColor(Color.WHITE);
+        track.setStroke(Math.max(1, dp(c, 1)), Color.BLACK);
+        track.setCornerRadius(h / 2f);
+        track.setSize(dp(c, 100), h);
+        GradientDrawable fill = new GradientDrawable();
+        fill.setColor(Color.BLACK);
+        fill.setCornerRadius(h / 2f);
+        fill.setSize(dp(c, 100), h);
+        ClipDrawable clip = new ClipDrawable(fill, Gravity.LEFT, ClipDrawable.HORIZONTAL);
+        LayerDrawable ld = new LayerDrawable(new Drawable[] { track, clip });
+        ld.setId(0, android.R.id.background);
+        ld.setId(1, android.R.id.progress);
+        sb.setProgressDrawable(ld);
+        // 轨道画多高由 ProgressBar 的 mMinHeight / mMaxHeight 决定（主题里约 20dp）；7.1 没有公开的设置方法，反射改成 6dp，失败就是粗一点
+        try {
+            for (String f : new String[] { "mMinHeight", "mMaxHeight" }) {
+                java.lang.reflect.Field fd = android.widget.ProgressBar.class.getDeclaredField(f);
+                fd.setAccessible(true);
+                fd.setInt(sb, h);
+            }
+        } catch (Throwable ignored) { }
+        GradientDrawable thumb = new GradientDrawable();
+        thumb.setColor(Color.WHITE);
+        thumb.setStroke(dp(c, 2), Color.BLACK);
+        thumb.setSize(dp(c, 18), dp(c, 26));
+        thumb.setCornerRadius(dp(c, 5));
+        sb.setThumb(thumb);
+        sb.setThumbOffset(dp(c, 2));
+        sb.setMinimumHeight(dp(c, 44));
+        sb.setPadding(dp(c, 12), dp(c, 9), dp(c, 12), dp(c, 9));
         sb.setSplitTrack(false);
         sb.setBackground(null);
     }

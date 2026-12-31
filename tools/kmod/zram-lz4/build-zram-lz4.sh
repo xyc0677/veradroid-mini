@@ -13,8 +13,8 @@ one() { # name tree zram-src-dir
     z=$B/zlz4-$1; rm -rf $z; mkdir -p $z; cp $3/*.[ch] $3/Makefile $z/; rm -f $z/*.mod.c $z/vd_*
     python3 $HERE/patch-zram.py $z $L >/dev/null
     chmod -R a+rwX $z
-    docker run --rm --cpus=2 --memory=3g -v $AOSP_WORK:$AOSP_WORK -v $WORK/aosp:$WORK/aosp -v $B:$B -w $2 vdaosp:7.1 \
-        sh -c "export ARCH=arm CROSS_COMPILE=$TC; nice -n 12 make M=$z modules > $z/build.log 2>&1; r=\$?; chmod -R a+rwX $z; exit \$r" || { grep -E "error" $z/build.log | head; return 1; }
+    docker run --rm --cpus=${CPUS:-1} --memory=3g -v $AOSP_WORK:$AOSP_WORK -v $WORK/aosp:$WORK/aosp -v $B:$B -w $2 vdaosp:7.1 \
+        sh -c "export ARCH=arm CROSS_COMPILE=$TC; nice -n 12 make M=$z modules > $z/build.log 2>&1; r=\$?; chmod -R a+rwX $z 2>/dev/null; exit \$r" || { grep -E "error" $z/build.log | head; return 1; }
     ${TC}nm -u $z/zram.ko | grep -q aeabi_uldivmod && { echo "$1: 64-bit division" >&2; return 1; }
     mkdir -p $OUT/$4; cp $z/zram.ko $OUT/$4/zram.ko; ${TC}strip --strip-debug $OUT/$4/zram.ko
     echo "$4/zram.ko $(strings $OUT/$4/zram.ko | grep ^vermagic=)"
@@ -23,9 +23,9 @@ one() { # name tree zram-src-dir
 G=$B/zsrc-pw3-30; rm -rf $G; mkdir -p $G; cp $K/linux-3.0.35-amazon/drivers/staging/zram/*.[ch] $G/
 printf 'obj-m := zram.o\nzram-y := zram_drv.o zram_sysfs.o xvmalloc.o\nccflags-y := -I$(src) -fno-pic -UCONFIG_ZRAM_DEBUG\n' > $G/Makefile
 rm -rf $OUT; mkdir -p $OUT
-one pw3-30 $K/linux-3.0.35-amazon $G 3.0.35-lab126 &
-one kv-565 $K/old30/src-kv-565 $K/old30/zram-kv-565 3.0.35-lab126/kv-565 &
-one pw2-5451 $K/old30/src-pw2-5451 $K/old30/zram-pw2-5451 3.0.35-lab126/pw2-5451 &
-one kt3-5162 $K/kt3/amz $K/kt3/out-zram 3.10.53-lab126/kt3-5162 &
-wait
+one pw3-30 $K/linux-3.0.35-amazon $G 3.0.35-lab126
+one kv-565 $K/old30/src-kv-565 $K/old30/zram-kv-565 3.0.35-lab126/kv-565
+one pw2-5451 $K/old30/src-pw2-5451 $K/old30/zram-pw2-5451 3.0.35-lab126/pw2-5451
+one kt3-5162 $K/kt3/amz $K/kt3/out-zram 3.10.53-lab126/kt3-5162
+
 find $OUT -name zram.ko | wc -l

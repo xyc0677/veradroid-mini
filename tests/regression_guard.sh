@@ -50,12 +50,14 @@ else
     BIN_TOTAL=0
     find host -type f \( \
         -name 'veradroid-epd' -o -name 'veradroid-input' -o -name 'vdd' \
-        -o -name 'vdminipanel' -o -name 'libvdshim.so' -o -name 'hwcomposer.kindle.so' \
+        -o -name 'vdminipanel' -o -name 'libvdshim.so' -o -name 'hwcomposer.kindle.so' -o -name 'vdpatch' \
     \) 2>/dev/null | sort > "$_list"
     while IFS= read -r b; do
         [ -n "$b" ] || continue
         BIN_TOTAL=$((BIN_TOTAL + 1))
-        idiv=$("$OBJDUMP" -d "$b" 2>/dev/null | grep -cE '[[:space:]](sdiv|udiv)[[:space:]]' || true)
+        # 去掉符号的 Thumb-2 程序，GNU objdump 会按 ARM 硬解码，常量偶尔像除法指令（误报）：入口是奇数地址就按 Thumb 解码
+        thumb=; case "$OBJDUMP" in *llvm*) ;; *) [ "$(od -An -tu1 -j24 -N1 "$b" | awk '{print $1 % 2}')" = 1 ] && thumb="-M force-thumb" ;; esac
+        idiv=$("$OBJDUMP" -d $thumb "$b" 2>/dev/null | grep -cE '[[:space:]](sdiv|udiv)[[:space:]]' || true)
         if [ "${idiv:-0}" = "0" ]; then
             ok "IDIV_COUNT=0: $b"
         else
@@ -94,11 +96,11 @@ fi
 
 MC="$REPO_DIR/host/boot/mini-config.conf"
 if grep -q '^: "\${VDMEMD:=0}"' "$MC" \
-    && grep -q '^: "\${KFB_SMOOTH:=2}"' "$MC" \
+    && grep -q '^: "\${KFB_SMOOTH:=3}"' "$MC" \
     && ! grep -q '^KFB_ONEPAGE=1' "$MC" \
     && ! grep -q '^KFB_RGB565=1' "$MC" \
     && ! grep -q '^VDD_RUST=0' "$MC"; then
-    ok "mini-config.conf has VDMEMD:=0, KFB_SMOOTH:=2, no forced ONEPAGE/RGB565, no stale VDD_RUST=0"
+    ok "mini-config.conf has VDMEMD:=0, KFB_SMOOTH:=3 (clear, since 0.4.59), no forced ONEPAGE/RGB565, no stale VDD_RUST=0"
 else
     fail "mini-config.conf failed invariant check"
 fi
@@ -111,12 +113,13 @@ else
 fi
 
 MEM="$REPO_DIR/host/boot/lib/memory.sh"
-if grep -q 'CACHE_DEDUP_S:-30' "$MEM" \
-    && grep -q '81920' "$MEM" \
+if grep -q 'sleep \${CACHE_DEDUP_S:-3}' "$MEM" \
+    && grep -q '_dd_min=\${CACHE_DEDUP_MIN_AVAIL_KB:-0}' "$MEM" \
+    && grep -q 'if \[ -f \$W/frozen \] || \[ -f \$W/saver_frozen \]; then sleep 60; continue; fi' "$MEM" \
     && grep -q 'dalvik\.vm\.backgroundgctype CMS' "$MEM" \
     && grep -q 'DisableHSpaceCompactForOOM' "$MEM" \
     && grep -q "grep -c '\^processor' /proc/cpuinfo" "$MEM"; then
-    ok "memory.sh has CACHE_DEDUP_S=30 + <80MB gate + CMS GC + CPU_CORES /proc/cpuinfo fallback"
+    ok "memory.sh: page-cache dedup every 3 s while running (0.4.57), not while frozen, optional avail gate; CMS GC; CPU_CORES /proc/cpuinfo fallback"
 else
     fail "memory.sh failed invariant check"
 fi
@@ -319,9 +322,16 @@ done
 for _k in 3.10.53-lab126/kt3-5162 3.0.35-lab126 3.0.35-lab126/kv-565 3.0.35-lab126/pw2-5451; do
     _vm="vermagic=${_k%%/*} preempt mod_unload ARMv7 p2v8"; [ "$_k" = 3.0.35-lab126/pw2-5451 ] && _vm='vermagic=3.0.35-lab126 mod_unload ARMv7 p2v8'
     for _m in vdloop zram; do LC_ALL=C grep -aqF "$_vm" "$_x/$_k/$_m.ko" 2>/dev/null || _bad="$_bad $_k/$_m"; done
-    LC_ALL=C grep -aq 'vd_lz4' "$_x/$_k/zram.ko" 2>/dev/null || _bad="$_bad $_k/zram-lz4"
+    LC_ALL=C grep -aq 'vd_lz4_build=2' "$_x/$_k/zram.ko" 2>/dev/null || _bad="$_bad $_k/zram-lz4"
 done
 ls "$_x"/4.1.15-lab126/*/zram.ko >/dev/null 2>&1 && _bad="$_bad 4.1-zram-in-boot-extra"
+# 2026-12-22: the 4.1.15 sets only the offline package carries ($VD/kmod, 5.16 / 5.17 firmwares) get vdloop too;
+# vdloop_ko finds their uname-v under $VD/kmod
+for _o in "$REPO_DIR"/tools/kmod/vdloop/offline-sets/4.1.15-lab126/*/; do
+    _n=$(basename "$_o")
+    LC_ALL=C grep -aqF 'vermagic=4.1.15-lab126 SMP preempt mod_unload modversions ARMv7 p2v8' "$_x/4.1.15-lab126/$_n/vdloop.ko" 2>/dev/null || _bad="$_bad offline/$_n"
+done
+grep -q '$VD/kmod/$_vk_r/$(basename "$_vk_d")/uname-v' "$REPO_DIR/host/boot/lib/common.sh" || _bad="$_bad vdloop_ko-offline"
 if [ -z "$_bad" ] && grep -q 'vdloop_mount "$1" "$2" && return 0' "$REPO_DIR/host/boot/lib/common.sh" \
    && grep -q '_vm_on=${LOOP_KMOD:-$(cat "$VD/state/loop-kmod" 2>/dev/null)}' "$REPO_DIR/host/boot/lib/common.sh" \
    && grep -q 'ZRAM_LZ4=0 ' "$REPO_DIR/host/boot/lib/settings.sh" \
@@ -341,7 +351,7 @@ fi
 # 2026-12-08 #78: the bridge's picture quality pass (GL16 FULL re-draw of "picture" tiles) flashed WeRead's 想法 sheet,
 # avatars and the IME keyboard after 均衡 became the default; Mini starts the bridge with --qpass 0 and sends QPASS on apply
 if [ "$(grep -c -- '--qpass ${KFB_QPASS:-0}' "$REPO_DIR/host/boot/lib/container.sh")" = 2 ] \
-    && grep -q '^    KFB_QPASS=0$' "$REPO_DIR/host/boot/lib/settings.sh" && grep -q 'epd_send QPASS ${KFB_QPASS:-0}' "$REPO_DIR/host/boot/lib/settings.sh"; then
+    && grep -q '^    KFB_QPASS=0$' "$REPO_DIR/host/boot/lib/settings.sh" && grep -q 'echo "QPASS ${KFB_QPASS:-0}"' "$REPO_DIR/host/boot/lib/settings.sh"; then
     ok "picture quality pass off by default (no 想法 / keyboard flashing)"
 else
     fail "bridge picture quality pass may flash WeRead sheets and the keyboard again"
@@ -422,7 +432,7 @@ fi
 
 # 云端预编译的 space 全量 AOT 不能被本地 speed-profile / speed 重编覆盖（PW3 模板：127 MB space 被换成 80 MB speed-profile）
 if grep -q 'speed-profile) case "\$1" in speed-profile|speed|everything|space) return 0' "$REPO_DIR/host/boot/lib/compile.sh" \
-    && grep -B3 -A1 '^        space)$' "$REPO_DIR/host/boot/lib/afterboot.sh" | grep -q 'return 0'; then
+    && grep -A2 '^        space|speed|everything)$' "$REPO_DIR/host/boot/lib/afterboot.sh" | grep -q 'return 0'; then
     ok "cloud space AOT counts as compiled (compile.sh + charging turbo AOT)"
 else
     fail "local recompiles may replace the cloud space AOT with a smaller speed-profile"
@@ -448,6 +458,135 @@ if sh "$REPO_DIR/tests/readstats_test.sh" >/dev/null 2>&1; then
     ok "reading time / battery stats (tests/readstats_test.sh)"
 else
     fail "reading time / battery stats broken (tests/readstats_test.sh)"
+fi
+if sh "$REPO_DIR/tests/wifi_ps_auto_test.sh" >/dev/null 2>&1; then
+    ok "Wi-Fi smart power save (tests/wifi_ps_auto_test.sh)"
+else
+    fail "Wi-Fi smart power save broken (tests/wifi_ps_auto_test.sh)"
+fi
+# 唤醒 / 冷启动提速（完整版 perf/resume 移植）：屏保里等出屏保事件；完整退出后 --stale 快速路径（stop.clean）；第二次 settings_load 守卫
+if sh "$REPO_DIR/tests/sleep_evwake_test.sh" >/dev/null 2>&1; then
+    ok "saver wake event watcher (tests/sleep_evwake_test.sh)"
+else
+    fail "saver wake event watcher broken (tests/sleep_evwake_test.sh)"
+fi
+if sh "$REPO_DIR/tests/perf_resume_test.sh" >/dev/null 2>&1; then
+    ok "cold start fast paths: stop.clean / settings_sig / wifid heal in background (tests/perf_resume_test.sh)"
+else
+    fail "cold start fast paths broken (tests/perf_resume_test.sh)"
+fi
+if sh "$REPO_DIR/tests/compile_aot_done_test.sh" >/dev/null 2>&1; then
+    ok "cloud AOT already installed is not queued again, no locked compile / force-stop (tests/compile_aot_done_test.sh)"
+else
+    fail "cloud AOT already installed still queued for local compile (tests/compile_aot_done_test.sh)"
+fi
+if sh "$REPO_DIR/tests/battery_epd_test.sh" >/dev/null 2>&1; then
+    ok "battery follows Kindle powerd (mirror + status, #409); display bridge from mainline epd.c 12-17 (tests/battery_epd_test.sh)"
+else
+    fail "battery sync / display bridge check broken (tests/battery_epd_test.sh)"
+fi
+
+if sh "$REPO_DIR/tests/thaw_fast_test.sh" >/dev/null 2>&1; then
+    ok "thaw fast path: detach before loading libs, display released right after thaw (tests/thaw_fast_test.sh)"
+else
+    fail "thaw fast path broken (tests/thaw_fast_test.sh)"
+fi
+
+# 2026-12-18 #417: the fast thaw (run inside the command listener started at cold boot) must not draw the boot splash over WeRead
+if sh "$REPO_DIR/tests/thaw_no_splash_test.sh" >/dev/null 2>&1; then
+    ok "fast thaw does not draw the boot splash (tests/thaw_no_splash_test.sh)"
+else
+    fail "fast thaw may draw the boot splash over Android (tests/thaw_no_splash_test.sh)"
+fi
+
+# 2026-12-18 #418/#417: tapping the entry while the return to Kindle (do_exit) is still running waits for it instead of racing it
+if sh "$REPO_DIR/tests/exit_wait_test.sh" >/dev/null 2>&1; then
+    ok "entry waits for an unfinished return to Kindle (tests/exit_wait_test.sh)"
+else
+    fail "entry may race an unfinished return to Kindle (tests/exit_wait_test.sh)"
+fi
+
+# 2026-12-18 #422/#423：面板“上传日志”带上显示桥计数（STATS）、SurfaceFlinger 图层 / hwcomposer 计数和窗口列表（查“返回后不刷新”）
+if sh "$REPO_DIR/tests/diag_display_test.sh" >/dev/null 2>&1; then
+    ok "diag carries epd STATS, dumpsys SurfaceFlinger and window list (tests/diag_display_test.sh)"
+else
+    fail "diag lacks the display evidence for 'screen not refreshed' reports (tests/diag_display_test.sh)"
+fi
+
+# 2026-12-18 #418 S8: returning to Kindle after an online update freezes as usual; the update is applied by a cold start on the next entry
+if sh "$REPO_DIR/tests/update_return_test.sh" >/dev/null 2>&1; then
+    ok "online update pending: return to Kindle freezes, next entry cold-starts to apply it (tests/update_return_test.sh)"
+else
+    fail "online update pending still stops Android on return, or the update is not applied on the next entry (tests/update_return_test.sh)"
+fi
+
+# 2026-12-18 #424 R54: system font picker in the MiniStub panel; "fallback" (default) only appends the font to the end of the fallback chain
+if sh "$REPO_DIR/tests/sysfont_test.sh" >/dev/null 2>&1; then
+    ok "system font: fallback mode appends only, replace mode (CJK fonts keep Roboto for Latin and curly quotes, #433), two-failed-boots safety, Kindle fonts folder, panel picker (tests/sysfont_test.sh)"
+else
+    fail "system font picker / fallback mode broken (tests/sysfont_test.sh)"
+fi
+if sh "$REPO_DIR/tests/cover_why_test.sh" >/dev/null 2>&1; then
+    ok "cover lookup says why nothing was found (#579); panel binary matches its source and links the FBInk with KT7 / PW7 (tests/cover_why_test.sh)"
+else
+    fail "cover lookup reason / panel binary out of step with its source or FBInk (tests/cover_why_test.sh)"
+fi
+if sh "$REPO_DIR/tests/index_note_test.sh" >/dev/null 2>&1; then
+    ok "each return to Kindle leaves one numbers-only line about the Kindle index; rescan log without file names; both in the diagnostics bundle (tests/index_note_test.sh)"
+else
+    fail "Kindle index note / diagnostics wiring broken (tests/index_note_test.sh)"
+fi
+
+# 2026-12-18 perf/battery（#427）：冻结的 Android 不再让输入设备唤醒源挡住 Kindle 休眠（epwfix）；屏保里守候活着时轮询放慢到每 20 秒
+if sh "$REPO_DIR/tests/battery_wake_test.sh" >/dev/null 2>&1; then
+    ok "EventHub input fds without EPOLLWAKEUP (epwfix), saver polling every 20 s while the wake watcher runs (tests/battery_wake_test.sh)"
+else
+    fail "epwfix / saver poll pace broken (tests/battery_wake_test.sh)"
+fi
+
+# 2026-12-18 #432 / #434：面板对比度以全局为准、重开面板显示刚改的值；极速面板亮度 / 暖光显示数值（#433 的中文字体整体替换在 sysfont_test 里）
+if sh "$REPO_DIR/tests/panel_values_test.sh" >/dev/null 2>&1; then
+    ok "panel values: global contrast wins over app profiles, pending contrast shown on re-open, quick panel shows brightness / warmth numbers (tests/panel_values_test.sh)"
+else
+    fail "panel contrast / quick panel values broken (tests/panel_values_test.sh)"
+fi
+if sh "$REPO_DIR/tests/tapguard_test.sh" >/dev/null 2>&1; then
+    ok "panel tap guard: swipes / taps right after a scroll do not click, reco is a small header button that asks first (tests/tapguard_test.sh)"
+else
+    fail "panel tap guard or reco button placement broken (tests/tapguard_test.sh)"
+fi
+
+# 2026-12-18 S1 + S13（完整版 perf/anr-nokill 移植）：ANR 不立刻杀进程，补丁版 services 由启动包里的差分拼出、按 md5 核对后绑上，ANR_FIX=0 还原
+if sh "$REPO_DIR/tests/anrfix_test.sh" >/dev/null 2>&1; then
+    ok "ANR no-kill services: md5-gated patch from bin/anrfix-*.vdp.gz, bound over the image, ANR_FIX=0 restores (tests/anrfix_test.sh)"
+else
+    fail "ANR no-kill services patch / bind / restore broken (tests/anrfix_test.sh)"
+fi
+
+# 2026-12-18 S10 #367：唤醒后断网，一发现断开、Kindle 没在自己重连就立刻推 Wi-Fi（不等 6 秒），正在重连时不打断
+if sh "$REPO_DIR/tests/wifi_wake_nudge_test.sh" >/dev/null 2>&1; then
+    ok "wake: Wi-Fi nudged at once when disconnected, a reconnect in progress is left alone (tests/wifi_wake_nudge_test.sh)"
+else
+    fail "wake: Wi-Fi nudge still waits 6 s, or interrupts a reconnect in progress (tests/wifi_wake_nudge_test.sh)"
+fi
+
+# 2026-12-18 S2/S3：512 MB 机型再进入（冷启动）时触摸前端的等待挪到容器启动前，不再干等
+if sh "$REPO_DIR/tests/reenter_cold_fast_test.sh" >/dev/null 2>&1; then
+    ok "cold re-entry: touch frontend wait deferred until just before the container starts (tests/reenter_cold_fast_test.sh)"
+else
+    fail "cold re-entry: touch frontend wait no longer deferred (tests/reenter_cold_fast_test.sh)"
+fi
+
+# R62 / #462：KUAL 菜单“完全退出 VeraDroid Mini”（走 boot/stop.sh 的 tmpfs 副本、防连点、没在运行只提示）
+if sh "$REPO_DIR/tests/boot_pkg_kmod_test.sh" >/dev/null 2>&1; then
+    ok "boot package kmod check: changed / missing / extra modules are refused (tests/boot_pkg_kmod_test.sh)"
+else
+    fail "boot package kmod check broken (tests/boot_pkg_kmod_test.sh)"
+fi
+if sh "$REPO_DIR/tests/kual_stop_test.sh" >/dev/null 2>&1; then
+    ok "KUAL full stop: tmpfs stop.sh, double-tap guard, not-running notice (tests/kual_stop_test.sh)"
+else
+    fail "KUAL full stop item broken (tests/kual_stop_test.sh)"
 fi
 
 echo "=== Summary: PASS=$PASS FAIL=$FAIL ==="

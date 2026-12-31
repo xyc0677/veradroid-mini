@@ -17,6 +17,10 @@
 #             1 = 一直开（开机时就起，和旧版一样）；0 = 关掉整个桥（配对页照样能用）
 #   BT_PT_MAP=volume|page|dpad|raw（默认 volume：下一页 = 音量-，上一页 = 音量+，微信读书等阅读 App 都认）；
 #   BT_PT_SWAP=1 反转方向；BT_KINDLE_PT=0 不接管 kindle-input-pt。
+# 读小文件不起进程（看门狗一轮里七成的外部命令是 $(cat 小文件)，走查 12-25）。每个用到的文件自己带一份定义：有的库会被单独引用。
+# fis <文件> <值>：文件第一行等于这个值（代替 [ "$(cat f 2>/dev/null)" = v ]）；rd <变量> <文件>：第一行读进变量，读不了时变量为空并返回 1。
+fis() { _fi=; [ -r "$1" ] && { read -r _fi < "$1"; } 2>/dev/null; [ "$_fi" = "$2" ]; }
+rd() { eval "$1="; [ -r "$2" ] || return 1; { read -r "$1" < "$2"; } 2>/dev/null; return 0; }
 BTF=com.lab126.btfd
 
 bt_supported() {
@@ -27,18 +31,67 @@ bt_supported() {
 }
 bt_mode() { case "${BT_BRIDGE:-auto}" in 0|off) echo 0 ;; 1|on) echo 1 ;; *) echo auto ;; esac; }
 
+# 诊断包里的蓝牙探测（bt-probe.txt，#604 #327）：“搜不到翻页器”的包以前看不出卡在哪一步——这台固件的蓝牙服务有哪些
+# 发现属性（StartDiscovery / StartLeDiscovery 在查过的 5.16–5.20 固件上都没有，扫描实际走的是 Kindle 的向导 triggerBTscan，
+# 向导在 5.20 以前只认音频设备）、有没有固件自带的命令行、桥有没有接上输入设备。
+# 只读：不触发扫描、不写任何属性；每条 lipc 命令限 3–4 秒（btfd 不回话时不拖住诊断收集）。不写设备名和地址，只写个数。
+bt_diag() {
+    bt_supported || { echo "bluetooth: no Kindle bluetooth stack on this device"; return 0; }
+    echo "firmware=$(head -1 /etc/prettyversion.txt 2>/dev/null)"
+    for bd_f in /usr/bin/btmanagerd /usr/sbin/btmanagerd /usr/bin/acsbtfd /usr/bin/btfd /usr/sbin/btfd /usr/bin/btd /usr/bin/bsa_server \
+                /usr/bin/ace_bt_cli /usr/local/bin/ace_bt_cli /usr/bin/btui; do
+        [ -e "$bd_f" ] && echo "have=$bd_f"
+    done
+    echo "BTstate=$(vd_timeout 3 lipc-get-prop $BTF BTstate 2>/dev/null)"
+    echo "isBtchRunning=$(vd_timeout 3 lipc-get-prop $BTF isBtchRunning 2>/dev/null)"
+    bd_p=$(vd_timeout 4 lipc-probe $BTF 2>/dev/null)
+    echo "props_total=$(printf '%s\n' "$bd_p" | grep -c .)"
+    for bd_k in StartDiscovery StartLeDiscovery StopDiscovery ClearDiscovered ListDiscovered ListLeDiscovered ListPaired triggerBTscan; do
+        case "$bd_p" in *"$bd_k"*) echo "prop $bd_k=yes" ;; *) echo "prop $bd_k=no" ;; esac
+    done
+    for bd_k in ListPaired ListDiscovered ListLeDiscovered; do
+        echo "$bd_k devices=$(vd_timeout 4 sh -c 'echo "{}" | lipc-hash-prop "$1" "$2" 2>/dev/null' sh $BTF $bd_k | grep -ciE '([0-9a-f]{2}[:-]){5}[0-9a-f]{2}')"
+    done
+    echo "bridge mode=$(bt_mode) pid=$(cat $W/bt.pid 2>/dev/null) alive=$( [ -f $W/bt.pid ] && alive $W/bt.pid && echo 1 || echo 0) restarts=$(cat $W/bt.restarts 2>/dev/null || echo 0)"
+    echo "--- bluetooth input devices (Bus=0005) seen by the Kindle kernel: $(grep -c 'Bus=0005' /proc/bus/input/devices 2>/dev/null)"
+    echo "--- last operation"; bt_redact < $X/ctl/bt.result 2>/dev/null
+    echo "--- key bridge log (last 40 lines)"; tail -n 40 $W/bt.log 2>/dev/null | bt_redact
+}
+# 诊断包里不带蓝牙设备的地址和名字（走查 2.0.205：bt.result 的 mac=…、按键桥日志的 name="…" 原样进了包）：
+# 地址只留前三段（厂商号，看得出是哪家的芯片），名字整个去掉。veradroid.log 进诊断包时也过这一遍（watchdog.sh diag_save）。
+bt_redact() {
+    # 地址：六段两位十六进制、分隔符从头到尾是同一种（全是冒号或全是横线），前后不再连着同类字符——“12:34:56-12:35:57”
+    # 这种时间段（分隔符是混的）不碰。由地址推出来的 IPv6（fe80::…）整个盖掉。名字：name= 前面不能是字母（deviceName= 不算）；
+    # 带引号的盖引号里的；不带引号的盖到下一个 “词=” 或行尾（名字里有空格也盖全）。（走查 2.0.205b）
+    # 写法：先给每行两头各垫一个空格，“前后不是同类字符”就不用写行首 / 行尾的分支（基本正则里的 \| 不是哪儿都有）；地址那两条
+    # 各做两遍（两个地址只隔一个字符时，第一遍吃掉了中间那个字符）。
+    _br_m='\([0-9A-Fa-f]\{2\}'
+    sed -e 's/^/ /' -e 's/$/ /' \
+        -e "s/\\([^0-9A-Fa-f:]\\)\\(${_br_m}:\\)\\{3\\}\\)${_br_m}:\\)\\{2\\}[0-9A-Fa-f]\\{2\\}\\([^0-9A-Fa-f:]\\)/\\1\\2xx:xx:xx\\5/g" \
+        -e "s/\\([^0-9A-Fa-f:]\\)\\(${_br_m}:\\)\\{3\\}\\)${_br_m}:\\)\\{2\\}[0-9A-Fa-f]\\{2\\}\\([^0-9A-Fa-f:]\\)/\\1\\2xx:xx:xx\\5/g" \
+        -e "s/\\([^0-9A-Fa-f-]\\)\\(${_br_m}-\\)\\{3\\}\\)${_br_m}-\\)\\{2\\}[0-9A-Fa-f]\\{2\\}\\([^0-9A-Fa-f-]\\)/\\1\\2xx-xx-xx\\5/g" \
+        -e "s/\\([^0-9A-Fa-f-]\\)\\(${_br_m}-\\)\\{3\\}\\)${_br_m}-\\)\\{2\\}[0-9A-Fa-f]\\{2\\}\\([^0-9A-Fa-f-]\\)/\\1\\2xx-xx-xx\\5/g" \
+        -e 's/fe80::[0-9A-Fa-f:]*/fe80::<hidden>/g' \
+        -e 's/\([^A-Za-z]\)name="[^"]*"/\1name="<hidden>"/g' -e "s/\\([^A-Za-z]\\)name='[^']*'/\\1name='<hidden>'/g" \
+        -e 's/\([^A-Za-z]\)name=[^"'"'"'<=][^=]* \([A-Za-z_][A-Za-z_0-9]*=\)/\1name=<hidden> \2/g' \
+        -e 's/\([^A-Za-z]\)name=[^"'"'"'<=][^=]*$/\1name=<hidden> /' \
+        -e 's/^ //' -e 's/ $//'
+}
+
 # 起 vdbtkeys，等 veradroid-btkeys 出现；成功时 btn = 它的 eventN，宿主上有节点
 bt_launch() {
     [ -x "$VD/bin/vdbtkeys" ] || { t "bt: vdbtkeys missing"; return 1; }
-    bt_stop                                      # 上次留下的（stop.sh 没跑完之类）
+    BT_IN_LAUNCH=1; bt_stop; BT_IN_LAUNCH=      # 上次留下的（stop.sh 没跑完之类）
     case "$BT_PT_MAP" in volume|page|dpad|raw) btm=$BT_PT_MAP ;; *) btm=volume ;; esac
     bts=; [ "$BT_PT_SWAP" = 1 ] && bts=--swap
     btk=; [ "$BT_KINDLE_PT" = 0 ] && btk=--no-kindle-pt
     chmod 666 /dev/uinput /dev/input/uinput 2>/dev/null
     : > $W/bt.log
     # 和 veradroid-input 一样不在 freezer 组里，冻结时还能收到放开 / 独占的信号
+    # --epd-fifo / --inject：程序里默认是完整版的路径，Mini 的运行目录不同，不给的话翻页器翻页没有动画（#767）
     $VD/bin/vdbtkeys $W/bt.log --map $btm $bts $btk --conf $SYS/settings.conf --pidfile $W/pid --state $W/bt.state \
-        --drop-flag $W/frozen --drop-flag $W/saver_frozen --action $VD/boot/action.sh </dev/null >/dev/null 2>&1 &
+        --drop-flag $W/frozen --drop-flag $W/saver_frozen --action $VD/boot/action.sh \
+        --epd-fifo $X/epd.fifo --inject $W/inject </dev/null >/dev/null 2>&1 &
     echo $! > $W/bt.pid
     i=0; btn=
     while [ $i -lt 15 ]; do
@@ -71,19 +124,29 @@ bt_start() {
     t "bt: bridge up, keys $KFB_BTKEYS map=$btm${bts:+ swap}"
 }
 
+# 字符设备节点的设备号，十进制“主:次”（和 sysfs 的 dev 文件一样写法）；不是设备就什么都不打印
+bt_rdev() { [ -c "$1" ] && set -- $(stat -c '0x%t 0x%T' "$1" 2>/dev/null) && [ -n "$2" ] && echo "$(($1)):$(($2))"; }
+
 # Android 已经在跑（或正在起）时起桥：veradroid-btkeys 的节点 mknod 进容器的 /dev/input，Android 的 EventHub 用 inotify 自己加上。
 bt_late_start() {
     alive $W/bt.pid && return 0
-    bt_launch || return 1
+    mkdir $W/bt.starting 2>/dev/null || return 0     # 别处正在起（看门狗和 bt_late_bg 可能同时进来）
+    bt_launch || { rmdir $W/bt.starting 2>/dev/null; return 1; }
+    rmdir $W/bt.starting 2>/dev/null
     dev=$(cat /sys/class/input/$btn/dev 2>/dev/null)
-    p=$(cat $W/pid 2>/dev/null); R=/proc/$p/root
+    rd p "$W/pid"; R=/proc/$p/root
     if [ -z "$p" ] || [ ! -f $R/system/build.prop ] || [ -z "$dev" ]; then
         t "bt: android not running, bridge not started"; bt_stop; return 1
     fi
     if [ "$(stat -c %d:%i $R/dev/input 2>/dev/null)" != "$(stat -c %d:%i /dev/input 2>/dev/null)" ]; then
+        # 先用设备自己的名字：开机头一秒 Android 的 ueventd 还没停，收到“新增设备”也会按这个名字建节点。以前我们另起名 event3，
+        # 撞上时同一个设备有两个节点，翻页器每按一下 Android 收到两次、一次翻两页（#743，KS3）。同名就只会有一个，谁先建都一样。
         n=
-        for e in event3 event10 event11 event12 event13 event14 event15; do [ -e $R/dev/input/$e ] || { n=$e; break; }; done
-        [ -n "$n" ] && mknod -m 666 $R/dev/input/$n c ${dev%%:*} ${dev##*:} 2>/dev/null || { t "bt: cannot publish $btn into android"; bt_stop; return 1; }
+        for e in $btn event3 event10 event11 event12 event13 event14 event15; do
+            [ -e $R/dev/input/$e ] || mknod -m 666 $R/dev/input/$e c ${dev%%:*} ${dev##*:} 2>/dev/null
+            [ "$(bt_rdev $R/dev/input/$e)" = "$dev" ] && { n=$e; chmod 666 $R/dev/input/$e 2>/dev/null; break; }
+        done
+        [ -n "$n" ] || { t "bt: cannot publish $btn into android"; bt_stop; return 1; }
         echo "$p $n" > $W/bt.node
     fi
     # 现在是 Kindle 在前台（冻结着）：先放开，回到 Android 时 input_grab 再独占
@@ -103,8 +166,9 @@ bt_late_bg() {
         i=0
         while [ $i -lt 90 ]; do
             [ -f $W/bt.auto ] || exit 0          # stop.sh 已经在停了
-            p=$(cat $W/pid 2>/dev/null)
-            [ -n "$p" ] && [ -f /proc/$p/root/system/build.prop ] && break
+            rd p "$W/pid"
+            # 等到 servicemanager 起来：那时 ueventd 已经停了，按键桥（和它给蓝牙键盘建的节点）不会再被它多建一份（#743）
+            [ -n "$p" ] && [ -f /proc/$p/root/system/build.prop ] && { pidof servicemanager >/dev/null 2>&1 || [ $i -ge 15 ]; } && break
             sleep 2; i=$((i + 1))
         done
         [ -f $W/bt.auto ] || exit 0
@@ -120,7 +184,7 @@ bt_late_bg() {
 # 它是 input_manager 建的常驻虚拟设备，PW6 5.20.2 真机上没配对任何东西时也在）
 bt_input_present() {
     for d in /sys/class/input/input*; do
-        [ "$(cat $d/id/bustype 2>/dev/null)" = 0005 ] || continue
+        fis "$d/id/bustype" 0005 || continue
         case "$(cat $d/name 2>/dev/null)" in veradroid-*|kindle-input-pt) ;; *) return 0 ;; esac
     done
     return 1
@@ -129,12 +193,14 @@ bt_input_present() {
 bt_release() { alive $W/bt.pid && kill -USR1 "$(cat $W/bt.pid)" 2>/dev/null; return 0; }
 # 回到 Android：桥在跑就重新独占；auto 模式下桥没起（开机时没有配对设备，后来在 Kindle 设置里配对了）就在后台查一次
 bt_grab() {
-    if alive $W/bt.pid; then kill -USR2 "$(cat $W/bt.pid)" 2>/dev/null; else bt_late_bg grab; fi
+    # 不在解冻的关键路径上（同完整版；bt_supported 的 lipc 查询要几百毫秒）
+    if alive $W/bt.pid; then kill -USR2 "$(cat $W/bt.pid)" 2>/dev/null; else ( bt_late_bg grab ) </dev/null 3>&- & fi
     return 0
 }
 bt_stop() {
     rm -f $W/bt.auto
-    p=$(cat $W/bt.pid 2>/dev/null)
+    [ -n "$BT_IN_LAUNCH" ] || rmdir $W/bt.starting 2>/dev/null
+    rd p "$W/bt.pid"
     if [ -n "$p" ] && kill -0 "$p" 2>/dev/null; then
         kill "$p" 2>/dev/null
         # 等它自己删掉 uinput 设备和容器里的键盘节点；1 秒还不走就强杀（内核会随 fd 关闭销毁 uinput 设备）
@@ -247,10 +313,10 @@ bt_lock() {
     _bt_me=$(sh -c 'echo $PPID')
     if ! mkdir $W/bt.op 2>/dev/null; then
         _bt_i=0
-        op=$(cat $W/bt.op/pid 2>/dev/null)
+        rd op "$W/bt.op/pid"
         while [ -z "$op" ] && [ $_bt_i -lt 3 ]; do
             usleep 50000 2>/dev/null || sleep 1
-            op=$(cat $W/bt.op/pid 2>/dev/null)
+            rd op "$W/bt.op/pid"
             _bt_i=$((_bt_i + 1))
         done
         if [ -n "$op" ] && kill -0 "$op" 2>/dev/null; then return 1; fi
@@ -432,24 +498,25 @@ bt_cmd() {
     if [ $# -ge 2 ]; then sub=$1; shift; arg="$*"; else sub=${1%% *}; arg=; [ "$sub" != "$1" ] && arg=${1#* }; fi
     case "$sub" in
         map|swap|bridge)
+            # 变量名不能用 k：settings_publish 里的循环也用 k，回来就变成别的键名，按键桥当场不起 / 不停（12-28）
             case "$sub:$arg" in
-                map:volume|map:page|map:dpad|map:raw) k=BT_PT_MAP ;;
-                swap:0|swap:1) k=BT_PT_SWAP ;;
-                bridge:auto|bridge:0|bridge:1) k=BT_BRIDGE ;;
+                map:volume|map:page|map:dpad|map:raw) bc_k=BT_PT_MAP ;;
+                swap:0|swap:1) bc_k=BT_PT_SWAP ;;
+                bridge:auto|bridge:0|bridge:1) bc_k=BT_BRIDGE ;;
                 *) t "bt: bad argument"; return 1 ;;
             esac
-            vd_conf_set $SYS/settings.conf "$k" "$arg" || t "bt: could not save $k (disk full?), settings.conf left as it was"
-            case "$k" in BT_PT_MAP) BT_PT_MAP=$arg ;; BT_PT_SWAP) BT_PT_SWAP=$arg ;; BT_BRIDGE) BT_BRIDGE=$arg ;; esac
+            vd_conf_set $SYS/settings.conf "$bc_k" "$arg" || t "bt: could not save $bc_k (disk full?), settings.conf left as it was"
+            case "$bc_k" in BT_PT_MAP) BT_PT_MAP=$arg ;; BT_PT_SWAP) BT_PT_SWAP=$arg ;; BT_BRIDGE) BT_BRIDGE=$arg ;; esac
             type settings_publish >/dev/null 2>&1 && settings_publish
             alive $W/bt.pid && kill -HUP "$(cat $W/bt.pid)" 2>/dev/null
-            if [ "$k" = BT_BRIDGE ] && bt_supported; then
+            if [ "$bc_k" = BT_BRIDGE ] && bt_supported; then
                 case "$arg" in
                     1) alive $W/bt.pid || ( bt_late_start ) </dev/null >>${LOG:-/dev/null} 2>&1 & ;;
                     auto) bt_late_bg cmd ;;
                     0) bt_stop ;;
                 esac
             fi
-            t "bt: $k=$arg"
+            t "bt: $bc_k=$arg"
             status_write 2>/dev/null
             return 0 ;;
     esac

@@ -886,15 +886,27 @@ static int vd_attach(struct vdl *v, const char *path, const char *lower, unsigne
 	struct request_queue *tq;
 	int r;
 
-	if (v->state != VD_FREE || v->open_cnt)
+	/* every refusal says why in the kernel log: user diagnostics only carry dmesg and the host's one line */
+	if (v->state != VD_FREE || v->open_cnt) {
+		printk(KERN_WARNING VD_NAME ": %s busy (state %d, open %d), not attaching %s\n", v->disk->disk_name,
+		       v->state, v->open_cnt, path);
 		return -EBUSY;
+	}
 	f = filp_open(path, O_RDONLY | O_LARGEFILE, 0);
-	if (IS_ERR(f))
+	if (IS_ERR(f)) {
+		printk(KERN_WARNING VD_NAME ": cannot open %s (%ld)\n", path, PTR_ERR(f));
 		return PTR_ERR(f);
+	}
 	inode = f->f_mapping->host;
 	r = -EINVAL;
-	if (!S_ISREG(inode->i_mode) || !inode->i_sb->s_bdev || !inode->i_mapping->a_ops->bmap ||
-	    !i_size_read(inode) || (i_size_read(inode) & (PAGE_SIZE - 1))) {
+	if (!S_ISREG(inode->i_mode) || !inode->i_sb->s_bdev || !inode->i_mapping->a_ops->bmap) {
+		printk(KERN_WARNING VD_NAME ": %s is not a regular file on a block device filesystem with bmap\n", path);
+		fput(f);
+		return r;
+	}
+	if (!i_size_read(inode) || (i_size_read(inode) & (PAGE_SIZE - 1))) {
+		printk(KERN_WARNING VD_NAME ": %s size %lld is not a non-zero multiple of %lu\n", path,
+		       (long long)i_size_read(inode), PAGE_SIZE);
 		fput(f);
 		return r;
 	}

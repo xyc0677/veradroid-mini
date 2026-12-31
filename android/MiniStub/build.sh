@@ -7,7 +7,7 @@ SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 OUT_APK="$SCRIPT_DIR/MiniStub.apk"
 AOSP_DIR="${AOSP_DIR:-$AOSP_WORK}"
 DOCKER_IMAGE="${DOCKER_IMAGE:-vdaosp:7.1}"
-NAS_HELPER="${NAS_HELPER:-$HOME/src"
+NAS_HELPER="${NAS_HELPER:-$HOME/src/nas}"
 
 build_local_nas() {
     WORK=/tmp/ministub-build
@@ -15,6 +15,8 @@ build_local_nas() {
     mkdir -p "$WORK/src"
     cp "$SCRIPT_DIR/AndroidManifest.xml" "$WORK/"
     cp -a "$SCRIPT_DIR/src/." "$WORK/src/"
+    [ -d "$SCRIPT_DIR/assets" ] && cp -a "$SCRIPT_DIR/assets" "$WORK/"   # appreco.conf（推荐设置，R34）
+    [ -d "$SCRIPT_DIR/res" ] && cp -a "$SCRIPT_DIR/res" "$WORK/"         # 无障碍服务配置（翻页键滚列表，#196）
     chmod -R a+rwX "$WORK"
 
     docker run --rm -u 0 \
@@ -41,7 +43,9 @@ build_local_nas() {
 
             "$DX" --dex --output=classes.dex classes
 
-            "$AAPT" package -f -M AndroidManifest.xml -I "$FW_RES" -F unsigned.apk
+            ASSETS=; [ -d assets ] && ASSETS="-A assets"
+            RES=; [ -d res ] && RES="-S res"
+            "$AAPT" package -f -M AndroidManifest.xml $ASSETS $RES -I "$FW_RES" -F unsigned.apk
             "$AAPT" add -f unsigned.apk classes.dex >/dev/null
 
             "$ZIPALIGN" -f 4 unsigned.apk aligned.apk
@@ -65,7 +69,7 @@ if [ -d "$AOSP_DIR/out" ] && command -v docker >/dev/null 2>&1; then
 elif [ -x "$NAS_HELPER" ]; then
     echo "Delegating MiniStub build to build host..."
     "$NAS_HELPER" "rm -rf /tmp/ministub-src && mkdir -p /tmp/ministub-src"
-    COPYFILE_DISABLE=1 tar -C "$SCRIPT_DIR" -cf - AndroidManifest.xml src build.sh | "$NAS_HELPER" "tar -C /tmp/ministub-src -xf -"
+    COPYFILE_DISABLE=1 tar -C "$SCRIPT_DIR" -cf - AndroidManifest.xml src assets res build.sh | "$NAS_HELPER" "tar -C /tmp/ministub-src -xf -"
     "$NAS_HELPER" "sh /tmp/ministub-src/build.sh"
     "$NAS_HELPER" "cat /tmp/ministub-src/MiniStub.apk" > "$OUT_APK"
     "$NAS_HELPER" "rm -rf /tmp/ministub-src"

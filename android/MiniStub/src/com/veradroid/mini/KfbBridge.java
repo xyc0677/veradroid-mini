@@ -32,6 +32,8 @@ final class KfbBridge {
     private static final File DIAG_RES_FILE = new File(CTL_DIR, "diag.res");
     private static final File UPDATE_RES_FILE = new File(CTL_DIR, "mini-update.result");
     private static final File CLEAN_RES_FILE = new File(CTL_DIR, "mini-clean.result");
+    private static final File BACK_FILE = new File(CTL_DIR, "mini-back");
+    private static final File FONTS_FILE = new File(CTL_DIR, "fonts");   // 系统字体候选（宿主 sysfont_list，#424）
 
     private static final ExecutorService SENDER = Executors.newSingleThreadExecutor(new ThreadFactory() {
         @Override
@@ -90,6 +92,28 @@ final class KfbBridge {
         if (b == null || b.length == 0) return null;
         String s = new String(b, StandardCharsets.UTF_8).trim();
         return s.isEmpty() ? null : s;
+    }
+
+    /** #675：系统盘里能还给 Kindle 的 MB（宿主清完缓存时算的），没有就是 0。 */
+    static int readGiveBackMb() {
+        if (!BACK_FILE.isFile() || !BACK_FILE.canRead()) return 0;
+        byte[] b = readBytes(BACK_FILE, 16);
+        if (b == null) return 0;
+        try {
+            return Math.max(0, Integer.parseInt(new String(b, StandardCharsets.UTF_8).trim()));
+        } catch (NumberFormatException e) {
+            return 0;
+        }
+    }
+
+    static long getFontsMtime() {
+        return FONTS_FILE.isFile() ? FONTS_FILE.lastModified() : 0L;
+    }
+
+    static String readFonts() {
+        if (!FONTS_FILE.isFile() || !FONTS_FILE.canRead()) return null;
+        byte[] b = readBytes(FONTS_FILE, 32768);
+        return b == null ? null : new String(b, StandardCharsets.UTF_8);
     }
 
     static Map<String, String> readStatus(Context ctx) {

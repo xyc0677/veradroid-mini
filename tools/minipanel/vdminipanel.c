@@ -7,7 +7,7 @@
  *
  * Usage:
  *   vdminipanel statusbar [--height <20..48>] [--invert] [--no-refresh]
- *   vdminipanel panel --touch <evdev> --cmd-fifo <fifo> [--timeout <sec>] [--no-restore]
+ *   vdminipanel panel --touch <evdev> --cmd-fifo <fifo> [--timeout <sec>] [--no-restore] [--rotate 0|90|180|270]
  */
 
 #define _GNU_SOURCE
@@ -28,6 +28,8 @@
 #include <unistd.h>
 
 #include "fbink.h"
+#include "touchmap.h"
+#include "panelcfg.h"
 
 /* icon: decode the cover and write a small grayscale PNG (Kindle library "live cover"). FBInk keeps its own
  * stb_image private (static), so this file carries its own static copy; stb is third-party code, its warnings
@@ -428,6 +430,54 @@ static void draw_button(int fbfd, const FBInkConfig *cfg, const FBInkState *st,
     draw_text_px(fbfd, cfg, tx, ty, fallback, pressed);
 }
 
+/* #434（Oasis）：前光 / 暖光旁边显示当前数值。宿主的 fl_up / fl_down / wm_up / wm_down（nativepanel.sh native_panel_fl_step /
+ * native_panel_wm_step）也是问 powerd 要数，这里同样用 lipc-get-prop 读。面板先画出来再读（不拖慢打开），读不到返回 -1。 */
+static int lipc_powerd_int(const char *prop) {
+    char cmd[128];
+    snprintf(cmd, sizeof(cmd), "lipc-get-prop com.lab126.powerd %s 2>/dev/null", prop);
+    FILE *fp = popen(cmd, "r");
+    if (!fp) return -1;
+    char buf[32];
+    int v = -1;
+    if (fgets(buf, sizeof(buf), fp)) {
+        char *end = NULL;
+        long l = strtol(buf, &end, 10);
+        if (end != buf && l >= 0 && l <= 1000) v = (int)l;
+    }
+    pclose(fp);
+    return v;
+}
+
+/* 和宿主一样一次 ±2、夹在 0..max（max 读不到按 24），面板上先按这个算出新值显示 */
+static int light_step_value(int cur, int delta, int max) {
+    if (cur < 0) return cur;
+    if (max <= 0) max = 24;
+    int n = cur + delta;
+    if (n < 0) n = 0;
+    if (n > max) n = max;
+    return n;
+}
+
+static void format_level(char *buf, size_t bufsz, const char *name, int v) {
+    if (v >= 0) snprintf(buf, bufsz, "%s %d", name, v);
+    else snprintf(buf, bufsz, "%s", name);
+}
+
+/* 数值格：白底、不加框，字和按钮一样居中（#434） */
+static void draw_value_cell(int fbfd, const FBInkConfig *cfg, const FBInkState *st, const PanelButton *btn) {
+    draw_rect_solid(fbfd, cfg, btn->x, btn->y, btn->w, btn->h, 0xFF);
+    if (g_ot_cjk_ready) {
+        uint16_t vw = (uint16_t)(st->view_width > 0 ? st->view_width : 600);
+        uint16_t px = (uint16_t)((btn->h * 38U) / 100U);
+        if (px < 20) px = 20;
+        if (px > 34) px = 34;
+        if (draw_ot_text_box(fbfd, cfg, vw, btn->x, btn->y, btn->w, btn->h, px, btn->label, false, true)) return;
+    }
+    const char *t = (btn->ascii_label && btn->ascii_label[0]) ? btn->ascii_label : btn->label;
+    int text_w = (int)strlen(t) * (int)st->font_w;
+    draw_text_px(fbfd, cfg, (int)btn->x + ((int)btn->w - text_w) / 2, (int)btn->y + ((int)btn->h - (int)st->font_h) / 2, t, false);
+}
+
 static bool write_cmd_fifo(const char *fifo_path, const char *cmd) {
     if (!fifo_path || !fifo_path[0] || !cmd || !cmd[0]) return false;
 
@@ -482,26 +532,13 @@ static void query_abs_range(int fd, unsigned int code_x, unsigned int code_y, Ax
     }
 }
 
-static int scale_coord(int val, int min_v, int max_v, int screen_max) {
-    if (max_v <= min_v) {
-        if (val < 0) return 0;
-        if (val >= screen_max) return screen_max - 1;
-        return val;
-    }
-    int64_t num = (int64_t)(val - min_v) * (int64_t)(screen_max - 1);
-    int64_t den = (int64_t)(max_v - min_v);
-    int res = (int)(num / den);
-    if (res < 0) res = 0;
-    if (res >= screen_max) res = screen_max - 1;
-    return res;
-}
-
 /*
  * Wait for a single touch tap (press + release) on touch_path, up to timeout_sec.
  * Supports MT Protocol B, MT Protocol A, and Single-Touch (ABS_X/Y + BTN_TOUCH).
- * Returns true if a tap was captured and writes screen-space (x, y) to *out_x / *out_y.
+ * Returns true if a tap was captured and writes panel (framebuffer) (x, y) to *out_x / *out_y.
+ * rot: the screen rotation veradroid-input applies to the virtual touch screen (see touchmap.h, #385).
  */
-static bool wait_single_tap_fd(int tfd, int timeout_sec,
+static bool wait_single_tap_fd(int tfd, int timeout_sec, int rot,
                                int view_w, int view_h, int *out_x, int *out_y) {
     int64_t deadline = monotonic_ms() + (int64_t)timeout_sec * 1000LL;
 
@@ -634,13 +671,11 @@ static bool wait_single_tap_fd(int tfd, int timeout_sec,
                         const AxisRange *rng = (is_mt && mt_range.valid)
                                                    ? &mt_range
                                                    : (st_range.valid ? &st_range : NULL);
-                        if (rng) {
-                            *out_x = scale_coord(cur_x, rng->min_x, rng->max_x, view_w);
-                            *out_y = scale_coord(cur_y, rng->min_y, rng->max_y, view_h);
-                        } else {
-                            *out_x = scale_coord(cur_x, 0, 0, view_w);
-                            *out_y = scale_coord(cur_y, 0, 0, view_h);
-                        }
+                        /* 横屏 / 倒过来时虚拟触摸屏报的是 Android 逻辑坐标，面板却按帧缓冲方向画：转回去（#385） */
+                        tm_touch_to_panel(cur_x, cur_y,
+                                          rng ? rng->min_x : 0, rng ? rng->max_x : 0,
+                                          rng ? rng->min_y : 0, rng ? rng->max_y : 0,
+                                          rot, view_w, view_h, out_x, out_y);
                         got_tap = true;
                         break;
                     }
@@ -693,6 +728,8 @@ static int cmd_panel(int argc, char **argv) {
     bool no_restore = false;
     bool require_grab = false;
     bool has_warm = false;   /* --warm: the Kindle has an adjustable warm light, add a 暖光 -/+ row */
+    int rot = 0;             /* --rotate: KFB_ROTATE in effect ($W/rotate); the touch device reports Android coordinates */
+    int cli_light_step = 0;  /* --light-step 1|2|3: optional override for #490 PANEL_LIGHT_STEP */
 
     for (int i = 0; i < argc; i++) {
         if (strcmp(argv[i], "--touch") == 0 && i + 1 < argc) {
@@ -708,15 +745,28 @@ static int cmd_panel(int argc, char **argv) {
             require_grab = true;
         } else if (strcmp(argv[i], "--warm") == 0) {
             has_warm = true;
+        } else if (strcmp(argv[i], "--rotate") == 0 && i + 1 < argc) {
+            rot = tm_norm_rot((int)strtol(argv[++i], NULL, 10));
+        } else if (strcmp(argv[i], "--light-step") == 0 && i + 1 < argc) {
+            cli_light_step = pcfg_parse_light_step_str(argv[++i]);
         } else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
             printf("Usage: vdminipanel panel --touch <evdev> --cmd-fifo <fifo> "
-                   "[--timeout <sec>] [--no-restore] [--require-grab] [--warm]\n");
+                   "[--timeout <sec>] [--no-restore] [--require-grab] [--warm] [--rotate 0|90|180|270] [--light-step 1|2|3]\n");
             return 0;
         } else {
             fprintf(stderr, "vdminipanel panel: unknown option '%s'\n", argv[i]);
             return 2;
         }
     }
+
+    static const char *const cfg_paths[] = {
+        "/dev/shm/veradroid-mini/kfb/settings",
+        "/dev/kfb/settings",
+        "/mnt/base-us/system/veradroid-mini/settings.conf",
+    };
+    const int light_step = pcfg_resolve_light_step(
+        cli_light_step, getenv("PANEL_LIGHT_STEP"), cfg_paths,
+        (int)(sizeof(cfg_paths) / sizeof(cfg_paths[0])));
 
     /* Acquire touch device + EVIOCGRAB BEFORE drawing to fb0 so taps never pass through */
     int tfd = -1;
@@ -872,7 +922,7 @@ static int cmd_panel(int argc, char **argv) {
         draw_text_px(fbfd, &cfg, hr_x, hdr_ty, hdr_right, true);
     }
 
-    /* Build 2-column button grid (5 rows x 2 cols = 10 buttons, 12 with warmth; tap outside closes) */
+    /* Build 2-column button grid (5 rows x 2 cols = 10 buttons, 12 with warmth, + 前光 / 暖光 value cells; tap outside closes) */
     bool wifi_on = detect_wifi_on();
     uint16_t col_w = (uint16_t)((panel_w - 2U * pad - gap) / 2U);
     uint16_t x0 = (uint16_t)(panel_x + pad);
@@ -886,15 +936,27 @@ static int cmd_panel(int argc, char **argv) {
     /* with a warm light the 暖光 row sits right under 前光, the other rows move down one */
     uint16_t r1 = has_warm ? y2 : y1, r2 = has_warm ? y3 : y2, r3 = has_warm ? y4 : y3, r4 = has_warm ? y5 : y4;
 
-    PanelButton buttons[12] = {
-        { x0, y0, col_w, btn_h, "前光 -",      "Frontlight -",  "fl_down",       0xFF },
-        { x1, y0, col_w, btn_h, "前光 +",      "Frontlight +",  "fl_up",         0xFF },
+    /* #434：前光 / 暖光那一排分三格：[前光 -] [亮度 N] [前光 +]，中间一格只显示数值（点它不关面板） */
+    uint16_t row_w = (uint16_t)(2U * col_w + gap);
+    uint16_t w3 = (uint16_t)((row_w - 2U * gap) / 3U);
+    uint16_t xm = (uint16_t)(x0 + w3 + gap);
+    uint16_t xr = (uint16_t)(x0 + row_w - w3);
+    char fl_txt[32], fl_ascii[32], wm_txt[32], wm_ascii[32];
+    format_level(fl_txt, sizeof(fl_txt), "亮度", -1);
+    format_level(fl_ascii, sizeof(fl_ascii), "FL", -1);
+    format_level(wm_txt, sizeof(wm_txt), "暖光", -1);
+    format_level(wm_ascii, sizeof(wm_ascii), "Warm", -1);
+
+    PanelButton buttons[14] = {
+        { x0, y0, w3,    btn_h, "前光 -",      "Frontlight -",  "fl_down",       0xFF },
+        { xr, y0, w3,    btn_h, "前光 +",      "Frontlight +",  "fl_up",         0xFF },
         { x0, r1, col_w, btn_h, "全屏刷新",    "Full Refresh",  "full",          0xFF },
-        { x1, r1, col_w, btn_h, "模式：极速",  "Mode: Fast",    "mode_fast",     0xFF },
-        { x0, r2, col_w, btn_h, "模式：清晰",  "Mode: Clear",   "mode_clear",    0xFF },
+        /* #757：两个模式放同一排，不然像是一个按钮在几档之间切换 */
+        { x0, r2, col_w, btn_h, "模式：极速",  "Mode: Fast",    "mode_fast",     0xFF },
+        { x1, r2, col_w, btn_h, "模式：清晰",  "Mode: Clear",   "mode_clear",    0xFF },
         /* #191 #193：卡顿时容易误触“返回 Kindle”，误触后要等很久重新开机；换成一键开关背光。
          * 返回 Kindle 仍在完整面板里，长按左下角也能回去 */
-        { x1, r2, col_w, btn_h, "背光 开/关",  "Light On/Off",  "fl_toggle",     0xFF },
+        { x1, r1, col_w, btn_h, "背光 开/关",  "Light On/Off",  "fl_toggle",     0xFF },
         { x0, r3, col_w, btn_h, "完整面板",    "Full Panel",    "panel_android", 0xFF },
         { x1, r3, col_w, btn_h,
           wifi_on ? "Wi-Fi：开" : "Wi-Fi：关",
@@ -903,13 +965,22 @@ static int cmd_panel(int argc, char **argv) {
         /* 反色（#184：极速面板里加反色），宿主的 invert 命令（cmd.sh，切换 KFB_INVERT）；关闭：只收起面板 */
         { x0, r4, col_w, btn_h, "反色",        "Invert",        "invert",        0xFF },
         { x1, r4, col_w, btn_h, "息屏",        "Sleep",         "sleepnow",      0xFF },   /* 群反馈：面板加熄屏；点空白处照样关面板 */
-        { x0, y1, col_w, btn_h, "暖光 -",      "Warmth -",      "wm_down",       0xFF },
-        { x1, y1, col_w, btn_h, "暖光 +",      "Warmth +",      "wm_up",         0xFF },
+        { x0, y1, w3,    btn_h, "暖光 -",      "Warmth -",      "wm_down",       0xFF },
+        { xr, y1, w3,    btn_h, "暖光 +",      "Warmth +",      "wm_up",         0xFF },
+        /* 数值格（cmd "value"：点了什么都不做）：12 = 前光，13 = 暖光 */
+        { xm, y0, w3,    btn_h, fl_txt,        fl_ascii,        "value",         0xFF },
+        { xm, y1, w3,    btn_h, wm_txt,        wm_ascii,        "value",         0xFF },
     };
     const int nbtn = has_warm ? 12 : 10;
+    const int IDX_FL_VAL = 12, IDX_WM_VAL = 13;
+    const int nall = 14;
+    bool show_btn[14];
+    for (int i = 0; i < nall; i++) show_btn[i] = i < nbtn || i == IDX_FL_VAL || (has_warm && i == IDX_WM_VAL);
 
-    for (int i = 0; i < nbtn; i++) {
-        draw_button(fbfd, &cfg, &st, &buttons[i], false);
+    for (int i = 0; i < nall; i++) {
+        if (!show_btn[i]) continue;
+        if (i >= 12) draw_value_cell(fbfd, &cfg, &st, &buttons[i]);
+        else draw_button(fbfd, &cfg, &st, &buttons[i], false);
     }
 
     /* Single atomic e-ink refresh for the whole panel */
@@ -917,6 +988,30 @@ static int cmd_panel(int argc, char **argv) {
     rcfg.no_refresh = false;
     rcfg.wfm_mode = WFM_AUTO;
     fbink_refresh_rect(fbfd, &panel_rect, &rcfg);
+
+    /* 面板已经出来了，再问 powerd 现在的亮度 / 暖光（lipc 在老机型上一次几十毫秒，不放在打开之前） */
+    int fl_cur = lipc_powerd_int("flIntensity");
+    int fl_max = lipc_powerd_int("flMaxIntensity");
+    int wm_cur = -1, wm_max = -1;
+    if (has_warm) {
+        wm_cur = lipc_powerd_int("currentAmberLevel");
+        wm_max = lipc_powerd_int("maxAmberLevel");
+        if (wm_max <= 0) wm_max = fl_max;
+    }
+    format_level(fl_txt, sizeof(fl_txt), "亮度", fl_cur);
+    format_level(fl_ascii, sizeof(fl_ascii), "FL", fl_cur);
+    format_level(wm_txt, sizeof(wm_txt), "暖光", wm_cur);
+    format_level(wm_ascii, sizeof(wm_ascii), "Warm", wm_cur);
+    if (fl_cur >= 0) {
+        draw_value_cell(fbfd, &cfg, &st, &buttons[IDX_FL_VAL]);
+        FBInkRect vr = { buttons[IDX_FL_VAL].x, buttons[IDX_FL_VAL].y, buttons[IDX_FL_VAL].w, buttons[IDX_FL_VAL].h };
+        fbink_refresh_rect(fbfd, &vr, &rcfg);
+    }
+    if (has_warm && wm_cur >= 0) {
+        draw_value_cell(fbfd, &cfg, &st, &buttons[IDX_WM_VAL]);
+        FBInkRect vr = { buttons[IDX_WM_VAL].x, buttons[IDX_WM_VAL].y, buttons[IDX_WM_VAL].w, buttons[IDX_WM_VAL].h };
+        fbink_refresh_rect(fbfd, &vr, &rcfg);
+    }
 
     /*
      * Interactive touch loop:
@@ -934,11 +1029,12 @@ static int cmd_panel(int argc, char **argv) {
         selected_cmd = NULL;
         hit_idx = -1;
 
-        if (!wait_single_tap_fd(tfd, timeout_sec, (int)vw, (int)vh, &tap_x, &tap_y)) {
+        if (!wait_single_tap_fd(tfd, timeout_sec, rot, (int)vw, (int)vh, &tap_x, &tap_y)) {
             break; /* idle timeout or signal */
         }
 
-        for (int i = 0; i < nbtn; i++) {
+        for (int i = 0; i < nall; i++) {
+            if (!show_btn[i]) continue;
             if (tap_x >= (int)buttons[i].x &&
                 tap_x < (int)(buttons[i].x + buttons[i].w) &&
                 tap_y >= (int)buttons[i].y &&
@@ -947,6 +1043,13 @@ static int cmd_panel(int argc, char **argv) {
                 selected_cmd = buttons[i].cmd;
                 break;
             }
+        }
+
+        /* 点在数值格上：什么都不做，面板照旧开着 */
+        if (hit_idx >= 0 && selected_cmd != NULL && strcmp(selected_cmd, "value") == 0) {
+            selected_cmd = NULL;
+            hit_idx = -1;
+            continue;
         }
 
         /* Keep panel open for repeatable frontlight adjustments */
@@ -964,6 +1067,30 @@ static int cmd_panel(int argc, char **argv) {
             nanosleep(&ts, NULL);
             draw_button(fbfd, &cfg, &st, &buttons[hit_idx], false);
             fbink_refresh_rect(fbfd, &br, &rcfg);
+            /* #434 / #490：数值跟着改（和宿主同样 ±light_step、夹在 0..max） */
+            int vi = -1;
+            if (strcmp(selected_cmd, "fl_up") == 0 || strcmp(selected_cmd, "fl_down") == 0) {
+                int nv = light_step_value(fl_cur, selected_cmd[3] == 'u' ? light_step : -light_step, fl_max);
+                if (nv != fl_cur) {
+                    fl_cur = nv;
+                    format_level(fl_txt, sizeof(fl_txt), "亮度", fl_cur);
+                    format_level(fl_ascii, sizeof(fl_ascii), "FL", fl_cur);
+                    vi = IDX_FL_VAL;
+                }
+            } else {
+                int nv = light_step_value(wm_cur, selected_cmd[3] == 'u' ? light_step : -light_step, wm_max);
+                if (nv != wm_cur) {
+                    wm_cur = nv;
+                    format_level(wm_txt, sizeof(wm_txt), "暖光", wm_cur);
+                    format_level(wm_ascii, sizeof(wm_ascii), "Warm", wm_cur);
+                    vi = IDX_WM_VAL;
+                }
+            }
+            if (vi >= 0) {
+                draw_value_cell(fbfd, &cfg, &st, &buttons[vi]);
+                FBInkRect vr = { buttons[vi].x, buttons[vi].y, buttons[vi].w, buttons[vi].h };
+                fbink_refresh_rect(fbfd, &vr, &rcfg);
+            }
             selected_cmd = NULL; /* already dispatched */
             hit_idx = -1;
             continue;
@@ -977,8 +1104,8 @@ static int cmd_panel(int argc, char **argv) {
         close(tfd);
     }
 
-    fprintf(stderr, "vdminipanel: panel touch=%s grabbed=%d view=%ux%u tap=(%d,%d) hit=%d cmd=%s\n",
-            touch_path ? touch_path : "none", grabbed ? 1 : 0, (unsigned)vw, (unsigned)vh,
+    fprintf(stderr, "vdminipanel: panel touch=%s grabbed=%d view=%ux%u rot=%d tap=(%d,%d) hit=%d cmd=%s\n",
+            touch_path ? touch_path : "none", grabbed ? 1 : 0, (unsigned)vw, (unsigned)vh, rot,
             tap_x, tap_y, hit_idx, selected_cmd ? selected_cmd : "none");
 
     /* Brief tactile invert feedback on the closing tapped button */
@@ -1798,6 +1925,24 @@ static bool try_url_str(const char *url, size_t ulen, const char *root, const ch
      * or the next B-tree cell's length varint (which may be printable ASCII!).
      * Trim right after standard image extensions (.jpg/.jpeg/.png/.webp) first.
      */
+    /* Imported books (#579 / #595, PW6 2.0.194 log): the cover URL is ".../wrepub/CB_xxx_parsecover", with no image
+     * extension to trim at. In the SQLite record the next column follows directly (one length byte, then the book
+     * format: "tepub", "aepub", "%epub"...), and those bytes are URL characters too, so the URL came out as
+     * "..._parsecovertepub" and its hash never matched the cached file. Cut right after "_parsecover". */
+    {
+        const char *pc = strstr(url, "_parsecover");
+        if (pc != NULL) {
+            size_t elen = (size_t)(pc - url) + strlen("_parsecover");
+            if (elen < ulen && elen < 512) {
+                char trimmed[512];
+                memcpy(trimmed, url, elen);
+                trimmed[elen] = '\0';
+                if (try_cover_url_variants(trimmed, root, fallback_root, out_path, out_sz)) {
+                    return true;
+                }
+            }
+        }
+    }
     static const char *const exts[] = { ".jpg", ".jpeg", ".png", ".webp", ".JPG", ".JPEG", ".PNG" };
     for (size_t ei = 0; ei < sizeof(exts) / sizeof(exts[0]); ei++) {
         const char *ep = strstr(url, exts[ei]);
@@ -1836,6 +1981,21 @@ static bool try_url_str(const char *url, size_t ulen, const char *root, const ch
  * No match = no WeRead cover (the caller shows the normal screensaver): better than another book's cover.
  */
 static int g_cover_score = 0;
+/* #579 (PW6 2.0.190: covers of some imported CB_ books never found, another CB_ book of the same user works):
+ * say WHY nothing was found, so the next diagnostics bundle tells which case it is:
+ *   occ   clean occurrences of the bookId in the databases (0 = the id is not there at all);
+ *   url   occurrences followed by a URL in the same row; nourl = followed by none (WeRead draws a text cover itself);
+ *   other the first URL is not a cover URL by is_cover_url (kept in `last`, so the rule can be widened with evidence);
+ *   miss  a cover URL that is not in the Glide cache (kept in `last`).
+ * Only the URL of this book's own row is printed (a public CDN address; the bookId is already in the log).
+ * occ counts every scanned file, the preferences file that names the current book included. */
+static int g_cd_occ = 0, g_cd_url = 0, g_cd_nourl = 0, g_cd_other = 0, g_cd_miss = 0;
+static char g_cd_last[161];
+static void cd_note_url(const char *url) {
+    size_t n = strlen(url); if (n > sizeof(g_cd_last) - 1) n = sizeof(g_cd_last) - 1;
+    for (size_t k = 0; k < n; k++) { unsigned char c = (unsigned char)url[k]; g_cd_last[k] = (c > ' ' && c < 127 && c != ')' && c != '(' && c != '=') ? (char)c : '_'; }   /* no '=': the host parses "bookid=" out of this line (saver.sh) */
+    g_cd_last[n] = '\0';
+}
 
 /* Where a numeric bookId occurrence sits: 0 = inside a longer number (a digit follows: never this book),
  * 1 = a digit right before it (a longer number, or just the low byte of the row's binary INTEGER id column:
@@ -1949,9 +2109,12 @@ static int find_cover_for_bookid_in_file(const char *path, const char *book_id,
             char url[512];
             char hit[512];
             size_t fwd_hi = (i + blen + 1024 < avail) ? (i + blen + 1024) : avail;
+            g_cd_occ++;
+            bool cd_seen = false;
             for (size_t j = i + blen; j + 16 < fwd_hi; j++) {
                 size_t ul = extract_url_at(buf, j, fwd_hi, url, sizeof(url));
                 if (ul == 0) continue;
+                cd_seen = true; g_cd_url++;
                 /* the first URL after the id belongs to this row: try it, then stop either way.
                  * Unless another bookId comes first: then this row had no cover and the URL is the next row's (#247). */
                 if (is_cover_url(url) && (url_has_bookid(url, book_id, numeric_id) || !other_bookid_between(buf, i + blen, j, book_id))) {
@@ -1959,10 +2122,11 @@ static int find_cover_for_bookid_in_file(const char *path, const char *book_id,
                     if (sc > best && try_url_str(url, ul, root, fallback_root, hit, sizeof(hit))) {
                         best = sc;
                         snprintf(out_path, out_sz, "%s", hit);
-                    }
-                }
+                    } else if (sc > best) { g_cd_miss++; cd_note_url(url); }
+                } else if (!is_cover_url(url)) { g_cd_other++; if (!g_cd_miss) cd_note_url(url); }
                 break;
             }
+            if (!cd_seen) g_cd_nourl++;
             if (best >= 3 || sqlite_like) continue;
             /* MMKV / JSON / XML: the URL may come before the id; closest first */
             size_t bwd_lo = (i > 256) ? (i - 256) : 0;
@@ -2120,6 +2284,7 @@ static int cmd_cover(int argc, char **argv) {
     cur_book_id[0] = '\0';
     const char *tier = "none";
     g_glide_webp_hits = 0;
+    g_cd_occ = g_cd_url = g_cd_nourl = g_cd_other = g_cd_miss = 0; g_cd_last[0] = '\0';
 
     /* Tier 1: native WeRead standby.png */
     if (find_standby_in_root(root, chosen, sizeof(chosen)) ||
@@ -2139,8 +2304,9 @@ static int cmd_cover(int argc, char **argv) {
 
     if (!chosen[0]) {
         if (cur_book_id[0]) {
-            fprintf(stderr, "no cover for current bookid=%s (root=%s webp_hit=%d)\n",
-                    cur_book_id, root, g_glide_webp_hits);
+            fprintf(stderr, "no cover for current bookid=%s (root=%s webp_hit=%d occ=%d url=%d nourl=%d other=%d miss=%d last=%s)\n",
+                    cur_book_id, root, g_glide_webp_hits, g_cd_occ, g_cd_url, g_cd_nourl, g_cd_other, g_cd_miss,
+                    g_cd_last[0] ? g_cd_last : "-");
         } else {
             fprintf(stderr, "no current bookid (root=%s); skipping random cache scan\n", root);
         }
@@ -2339,7 +2505,7 @@ static void print_usage(void) {
     printf("vdminipanel — Native FBInk status bar, quick panel & WeRead cover screensaver\n"
            "Usage:\n"
            "  vdminipanel statusbar [--height <20..48>] [--invert] [--no-refresh]\n"
-           "  vdminipanel panel --touch <evdev> --cmd-fifo <fifo> [--timeout <sec>] [--no-restore]\n"
+           "  vdminipanel panel --touch <evdev> --cmd-fifo <fifo> [--timeout <sec>] [--no-restore] [--rotate 0|90|180|270]\n"
            "  vdminipanel cover [--root <dir>] [--fallback-root <dir>] [--fb | --print-only]\n"
            "  vdminipanel icon --out <png> [--root <dir>] [--fallback-root <dir>] [--size WxH]\n");
 }
