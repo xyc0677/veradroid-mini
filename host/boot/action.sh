@@ -135,6 +135,9 @@ run_action() {
                 [ -r "$X/native-panel" ] && read -r _np < "$X/native-panel" 2>/dev/null
                 [ -n "$_np" ] || { [ -r "$SYS/native-panel" ] && read -r _np < "$SYS/native-panel" 2>/dev/null; }
                 [ -n "$_np" ] || _np=${NATIVE_PANEL:-${MINI_NATIVE_PANEL:-0}}
+                # 完整面板已经开着（它在 home/tzoff 里写着 panel）：再下拉一次不用又弹“面板”牌子（#843）。命令照发：记号万一是旧的，面板也要打得开
+                _tz=; [ "$_np" = 1 ] || { [ -r "$X/home/tzoff" ] && read -r _tz < "$X/home/tzoff" 2>/dev/null; }
+                case "$_tz" in *panel*) _np=1 ;; esac
                 [ "$_np" = 1 ] || ( hint panel "PANEL|面板" ) </dev/null >/dev/null 2>&1 &
             else
                 : > $X/ctl/.act.$1.$$ && mv -f $X/ctl/.act.$1.$$ $X/ctl/act.$1; watch_ctl act.$1

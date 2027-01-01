@@ -2,6 +2,7 @@
 # #666：微信读书字体目录除了 Kindle 系统字体（中文只有黑体、宋体），还接 Kindle 里另外下载的字体包
 # （/var/local/font/mnt/<语言>_font/fonts：圆体 STYuan、楷体 STKai）。粗体不接；系统目录里同名的优先；软链目录不进；跑两次不重复。
 cd "$(dirname "$0")/.." || exit 2
+export WEREAD_FONTS_BIND=1     # 默认关（微信读书不读这个目录），这里打开了测
 fail=0
 F() { echo "FAIL $*"; fail=1; }
 T=$(mktemp -d) || exit 2

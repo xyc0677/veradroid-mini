@@ -370,9 +370,35 @@ img_release() { # loopN...
     [ -n "$hl" ] || t "storage: system image still attached to $* but no process holds it"
     return 0
 }
+# 系统盘的文件系统自己记着“有错误”（超级块 s_state 的第 2 位，内核发现元数据对不上时写的）
+sm_err_flag() {
+    _se_b=$(dd if="${1:-$SYSTEM_IMG}" bs=1 skip=1082 count=1 2>/dev/null | od -An -tu1 2>/dev/null | tr -d ' \n')
+    case "$_se_b" in ''|*[!0-9]*) return 1 ;; esac
+    [ $((_se_b & 2)) != 0 ]
+}
+# 系统盘还挂着（上次退出没卸掉、更新完直接启动），而它已经记了错误：以前看到挂着就直接用，挂载前的检查修复一直跳过，带着坏的元数据
+# 越写越坏（#819 PW5：内核一直报“Data will be lost”，微信读书扫了码也存不下登录，重启 VeraDroid 也好不了）。
+# 只在真正启动 Android、没有别的流程在用时：卸下来，让后面照常检查修复再挂。卸不掉就算了，不硬卸。
+sm_err_remount() {
+    [ -n "$ST_START" ] && [ -z "$ST_OWNER" ] && grep -q " $SYS " /proc/mounts || return 0
+    [ -d $W/starting ] && return 0
+    _sr_p=$(cat $W/pid 2>/dev/null); [ -n "$_sr_p" ] && kill -0 "$_sr_p" 2>/dev/null && return 0
+    _sr_d=$(awk -v m="$SYS" '$2 == m { print $1 }' /proc/mounts | tail -1)
+    [ -b "$_sr_d" ] || _sr_d=$SYSTEM_IMG
+    sm_err_flag "$_sr_d" || return 0
+    [ -n "$(awk -v d="$SYS" 'index($2, d "/") == 1' /proc/mounts)" ] && { t "storage: the system disk has file system errors but is still in use, not repaired this time"; return 0; }
+    sync
+    for _sr_s in $(awk -v s="$SYS/" 'NR > 1 && index($1, s) == 1 { print $1 }' /proc/swaps 2>/dev/null); do swapoff "$_sr_s" 2>/dev/null; done
+    if umount "$SYS" 2>/dev/null; then
+        for l in $(img_loops); do losetup -d "$(loop_dev $l)" 2>/dev/null; done
+        t "storage: the system disk has file system errors, unmounted to check and repair it"
+    else t "storage: the system disk has file system errors but is busy, not repaired this time"; fi
+    return 0
+}
 storage_mount() {
     SM_ERR=; SM_NEED=
     [ -f "$SYSTEM_IMG" ] || return 0
+    sm_err_remount
     type sg_premount >/dev/null 2>&1 && sg_premount     # sysgrow.sh：更新后还挂着、又该扩容时先卸下来（只在启动 Android 时）
     if grep -q " $SYS " /proc/mounts; then
         # 安装器（旧版）挂的可能没带 user_xattr：补上（remount 不影响正在用的文件）

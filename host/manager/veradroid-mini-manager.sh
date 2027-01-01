@@ -529,9 +529,9 @@ cmd_diagnose() {
             echo "  [OK] 无主线共存冲突"
         fi
         _free_mb=$(df -Pm "$BASE_US" 2>/dev/null | awk 'NR==2{print $4; exit}')
-        echo "  $BASE_US 剩余: ${_free_mb:-?} MB（首次安装需 >= 1500 MB）"
-        if [ ! -f "$SYSTEM_IMG" ] && [ "${_free_mb:-0}" -gt 0 ] 2>/dev/null && [ "${_free_mb:-0}" -lt 1500 ] 2>/dev/null; then
-            echo "  [FAIL] 剩余空间不足 1500 MB，安装器会拒绝安装：请先删书或旧安装包"
+        echo "  $BASE_US 剩余: ${_free_mb:-?} MB（首次安装需 >= 930 MB，建议 1800 MB 以上）"
+        if [ ! -f "$SYSTEM_IMG" ] && [ "${_free_mb:-0}" -gt 0 ] 2>/dev/null && [ "${_free_mb:-0}" -lt 930 ] 2>/dev/null; then
+            echo "  [FAIL] 剩余空间不足 930 MB，安装器会拒绝安装：请先删书或旧安装包"
         fi
         if [ -r "$VD/logs/install.log" ]; then
             echo "  安装日志 install.log 最后 15 行:"

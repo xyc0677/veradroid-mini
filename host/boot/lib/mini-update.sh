@@ -483,10 +483,62 @@ weread_aot_autosync() {
     return 0
 }
 
+# 提示页的“联网下载”（cmd: weread_fetch）：安装时没下成微信读书的机器，以前只能插电脑放安装包（#803）。
+# 地址和 sha256 取自安装器同一份清单；核对过才放进 apks 文件夹，接着走“重新检测”那条路装。进度 / 原因写 ctl/weread.dl，一行：
+#   RUN|<进度>   ERR|<原因>   （装上或交给安装后删掉）
+WEREAD_FETCH_MANIFEST="https://veradroid.wenjin.jp/static/bootstrap-mini.json"
+weread_fetch_say() {
+    [ -d "$X/ctl" ] || return 0
+    printf '%s\n' "$1" > "$X/ctl/weread.dl.tmp" 2>/dev/null && chmod 644 "$X/ctl/weread.dl.tmp" 2>/dev/null && mv -f "$X/ctl/weread.dl.tmp" "$X/ctl/weread.dl" 2>/dev/null
+    return 0
+}
+weread_fetch() {
+    _wf_o=; { read -r _wf_o < "$W/weread.dl.pid"; } 2>/dev/null
+    [ -n "$_wf_o" ] && kill -0 "$_wf_o" 2>/dev/null && return 0        # 连点两下：已经在下了
+    read -r _wf_me _ < /proc/self/stat; echo "$_wf_me" > "$W/weread.dl.pid"
+    echo "$_wf_me" > "$W/installing"                                   # 息屏时不冻结（pkg_busy）
+    _wf_b=${MINI_BASE:-/mnt/base-us}/veradroid-mini; _wf_d=$_wf_b/wr-dl
+    rm -rf "$_wf_d" 2>/dev/null; mkdir -p "$_wf_d" "$_wf_b/apks" 2>/dev/null
+    weread_fetch_say "RUN|正在连接下载服务器…"
+    _wf_err=
+    _wf_free=$(df -Pk "$_wf_b" 2>/dev/null | awk 'NR > 1 { print $(NF - 2); exit }')
+    _mu_co=; _mu_insec=
+    if [ -n "$_wf_free" ] && [ "$_wf_free" -lt 102400 ] 2>/dev/null; then _wf_err="Kindle 剩余空间只有 $((_wf_free / 1024)) MB，至少要 100 MB"
+    elif ! _mu_fetch "$WEREAD_FETCH_MANIFEST" "$_wf_d/m.json" 30; then _wf_err="连不上下载服务器（$(_mu_curl_why "${_MU_LAST_RC:-}")），请先确认 Kindle 已连上 Wi-Fi"
+    else
+        _wf_u=$(_mu_json_get weread_url "$_wf_d/m.json"); _wf_s=$(_mu_json_get weread_sha256 "$_wf_d/m.json" | tr 'A-Z' 'a-z')
+        if ! _mu_valid_url "$_wf_u" || ! _mu_valid_sha256 "$_wf_s"; then _wf_err="服务器上的下载信息不对，请稍后再试"
+        else
+            ( while [ -f "$_wf_d/m.json" ]; do
+                _wf_n=$(cat "$_wf_d/w.apk.part" 2>/dev/null | wc -c)
+                weread_fetch_say "RUN|已下载 $(( ${_wf_n:-0} / 1048576 )) MB，共约 37 MB"
+                sleep 5
+              done ) 3>&- &
+            _wf_p=$!
+            _wf_rc=0; _mu_fetch "$_wf_u" "$_wf_d/w.apk" 1200 || _wf_rc=1
+            rm -f "$_wf_d/m.json"; kill "$_wf_p" 2>/dev/null; wait "$_wf_p" 2>/dev/null
+            if [ "$_wf_rc" != 0 ]; then _wf_err="没有下载完（$(_mu_curl_why "${_MU_LAST_RC:-}")）"
+            elif [ "$(_mu_sha256 "$_wf_d/w.apk")" != "$_wf_s" ]; then _wf_err="下载的文件不完整，请再试一次"
+            elif ! mv -f "$_wf_d/w.apk" "$_wf_b/apks/weread.apk"; then _wf_err="写不进 Kindle 的存储"
+            fi
+        fi
+    fi
+    rm -rf "$_wf_d" 2>/dev/null
+    if [ -n "$_wf_err" ]; then
+        t "weread_fetch: failed: $_wf_err"; weread_fetch_say "ERR|$_wf_err"
+        rm -f "$W/installing" "$W/weread.dl.pid"; return 1
+    fi
+    t "weread_fetch: downloaded and verified, installing"
+    mini_installing_flag_set                                          # 页面直接转成“正在安装”，中间不闪回“未检测到”
+    rm -f "$X/ctl/weread.dl" "$W/weread.dl.pid"
+    mini_rescan_apks
+}
+
 # 看门狗每轮调：开机 2 分钟后、微信读书已装好时，每次开机后台做一次（低优先级）
 weread_aot_autosync_tick() {
     [ -f "$W/weread.aot.sync.started" ] && return 0
     [ -f "$W/booted" ] || return 0
+    [ -f "$W/wifi.useroff" ] && { _wat_net=0; return 0; }     # 用户自己关着 Wi-Fi：不用查，省得每轮起几个进程
     # 512MB 单核礼让：唤醒黄金窗口或用户最近 30 秒内正在活跃翻页阅读时推迟，避免下载/解压几十 MB 引发 I/O 卡顿
     type wake_in_grace >/dev/null 2>&1 && wake_in_grace && return 0
     type reading_active_s >/dev/null 2>&1 && reading_active_s 30 && return 0
@@ -495,6 +547,10 @@ weread_aot_autosync_tick() {
     [ -f "$SYS/data/system/packages.list" ] && grep -q '^com.tencent.weread.eink ' "$SYS/data/system/packages.list" 2>/dev/null || return 0
     _wat_b=$(cat "$W/booted" 2>/dev/null | tr -cd '0-9'); _wat_up=$(cut -d. -f1 /proc/uptime 2>/dev/null)
     [ -n "$_wat_b" ] && [ $((_wat_up - _wat_b)) -ge 120 ] 2>/dev/null || return 0
+    # 没网就先不开始，也不占次数：平时关着 Wi-Fi 看书的人，三次都落在关网的时候，后来开了网也不再试，一直没用上加速包（PW3 日志）。
+    # 刚连上的头一轮也不算，下一轮还连着才下（开网多半是要马上用）
+    if type net_host_up >/dev/null 2>&1 && ! net_host_up; then _wat_net=0; return 0; fi
+    _wat_net=$((${_wat_net:-0} + 1)); [ "$_wat_net" -ge 2 ] || return 0
     : > "$W/weread.aot.sync.started"
     ( read -r _wat_pid _ < /proc/self/stat 2>/dev/null && { renice -n 19 -p "$_wat_pid" >/dev/null 2>&1; ionice -c 3 -p "$_wat_pid" >/dev/null 2>&1; }
       weread_aot_autosync ) </dev/null >>"$LOG" 2>&1 &

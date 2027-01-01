@@ -105,16 +105,22 @@ grep -q '^lanip=$' "$T/st/x/ctl/status" || fail "Case E: wlan0 IP reported when 
 grep -q '^wificonn=0$' "$T/st/x/ctl/status" || fail "Case E: wificonn!=0 when wifi=0"
 grep -q '^ssid=$' "$T/st/x/ctl/status" || fail "Case E: ssid leaked when wifi=0"
 
-# Case F: iwgetid 为空时通过 lipc-hash-prop 回退；connected=no 时不泄漏
+# Case F: iwgetid 为空时通过 lipc-hash-prop 回退；网卡在线、有地址和默认路由时不看 connected 字段
+# （KPW5 连着时 wifid 也会写 no，面板就没有网络名，#841）；真的断网（没有默认路由）时旧名字照样不能漏出来
 echo 1 > "$T/st/ws"
 : > "$T/st/ssid"
 printf 'connected = "yes"\nessid = "HashAP"\n' > "$T/st/hash"
 run_status
 grep -q '^wificonn=1$' "$T/st/x/ctl/status" || fail "Case F1: wificonn!=1"
 grep -q '^ssid=HashAP$' "$T/st/x/ctl/status" || fail "Case F1: hash fallback ssid missing"
-printf 'connected = "no"\nessid = "StaleAP"\n' > "$T/st/hash"
+printf 'connected = "no"\nessid = "HashAP"\n' > "$T/st/hash"
 run_status
-grep -q '^ssid=$' "$T/st/x/ctl/status" || fail "Case F2: disconnected hash ssid leaked"
+grep -q '^ssid=HashAP$' "$T/st/x/ctl/status" || fail "Case F2: online but ssid missing because wifid says connected=no"
+cp "$T/st/route" "$T/st/route.ok"
+printf 'Iface\tDestination\tGateway\tFlags\nwlan0\t0001A8C0\t00000000\t0001\n' > "$T/st/route"
+run_status
+grep -q '^ssid=$' "$T/st/x/ctl/status" || fail "Case F3: disconnected hash ssid leaked"
+mv "$T/st/route.ok" "$T/st/route"
 pass "status.sh fake-connection filtering & wificonn reporting"
 
 # 3. network.sh 假连接过滤、状态同步与唤醒一次性自愈单测

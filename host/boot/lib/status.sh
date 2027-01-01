@@ -142,9 +142,9 @@ status_write() {
         ssid=$(iwgetid -r 2>/dev/null | tr -d '\r\n')
         if [ -z "$ssid" ] && command -v lipc-hash-prop >/dev/null 2>&1; then
             _st_ce=$(vd_timeout 2 lipc-hash-prop -n com.lab126.wifid currentEssid 2>/dev/null)
-            case "$_st_ce" in *'connected = "yes"'*)
-                ssid=$(printf '%s\n' "$_st_ce" | sed -n 's/^[[:space:]]*essid = "\(.*\)"[[:space:]]*$/\1/p' | head -1 | tr -d '\r\n') ;;
-            esac
+            # 不看 connected 字段：KPW5 的 wifid 连着时它也会写 no（cmd.sh wifi_essid_any 同样不看），面板就只剩“已连接”、没有网络名（#841）。
+            # 走到这里已经核对过网卡在线、有地址和默认路由
+            ssid=$(printf '%s\n' "$_st_ce" | sed -n 's/^[[:space:]]*essid = "\(.*\)"[[:space:]]*$/\1/p' | head -1 | tr -d '\r\n')
         fi
         case "$ssid" in ''|none|null) ssid= ;; esac
     fi

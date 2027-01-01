@@ -983,7 +983,11 @@ compile_lock_begin() { # pkg：盖上锁屏、结束微信读书
     # 回到桌面（Kiosk 看到锁就不再打开微信读书），再结束它：编的时候它不能有进程，否则拿到的是半截的代码
     adb_sh "am start -a android.intent.action.MAIN -c android.intent.category.HOME -f 0x10000000" >/dev/null 2>&1
     adb_sh "am force-stop $1" >/dev/null 2>&1
-    clb_i=0; while compile_app_running "$1" && [ $clb_i -lt 10 ]; do sleep 1; clb_i=$((clb_i + 1)); done
+    # 它正在启动时，结束以后不到一秒又被系统拉起来（桌面还没到前面，它的页面还排着队；模拟器 12-31：锁着屏干等 10 分钟）：每 3 秒再结束一次
+    clb_i=0; while compile_app_running "$1" && [ $clb_i -lt 12 ]; do
+        sleep 1; clb_i=$((clb_i + 1))
+        [ $((clb_i % 3)) = 0 ] && compile_app_running "$1" && adb_sh "am force-stop $1" >/dev/null 2>&1
+    done
     # 编的时候不进屏保（群 #412/#413）：没人碰机器，Kindle 过一会儿就进屏保，Android 一冻编译就停，好几分钟的编译要拖很久。
     # 原来是 0 才改成 1，原值记在 $W/compile.pss，撤锁 / 回 Kindle / 停止时改回（stop.sh 也认它，免得一直不睡耗电）
     if [ ! -f $W/compile.pss ] && [ "$(vd_timeout 5 lipc-get-prop com.lab126.powerd preventScreenSaver 2>/dev/null)" = 0 ]; then
@@ -1068,6 +1072,11 @@ compile_worker() {
             line="$cl_p${cl_f:+ $cl_f}"; break
         done < $CQ
         if [ -z "$line" ] && [ -n "$crun" ]; then
+            # 锁着屏就是在等它编，用户什么也做不了：直接结束，不走“在后台跑满 10 分钟再请它退”那条路
+            case "$crun " in *" ${CLK:-/} "*)
+                t "compile: $CLK is still running behind the locked screen, stopping it"
+                adb_sh_t 30 "am force-stop $CLK" >/dev/null 2>&1; compile_nap 2; compile_app_running "$CLK" || continue ;;
+            esac
             compile_bg_kill $crun
             cr1=${crun# }; cr1=${cr1%% *}
             compile_status state=waiting reason=等应用退出后再优化 code=running "pkg=$cr1" "index=$idx" "total=$tot" "last=$last" "msg=等应用退出后再优化"

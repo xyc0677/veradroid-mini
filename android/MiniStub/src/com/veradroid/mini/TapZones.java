@@ -24,7 +24,7 @@ final class TapZones {
         try {
             if (!OWNERS.isEmpty()) {
                 FileOutputStream o = new FileOutputStream(MARK);
-                try { o.write('1'); o.write('\n'); } finally { o.close(); }
+                try { o.write(OWNERS.toString().getBytes()); } finally { o.close(); }
                 return true;
             }
             return !MARK.exists() || MARK.delete() || !MARK.exists();

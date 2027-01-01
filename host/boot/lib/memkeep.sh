@@ -485,7 +485,9 @@ mem_squeeze_tick() {
     [ "${mq_s:-0}" -ge "${MEM_SQUEEZE_ZRAM_MB:-64}" ] || return 0
     _MEMSQ_T=$mq_t
     mq_g1=0
-    if [ "${MEM_SQUEEZE_FG:-1}" != 0 ] && [ $((mq_t - _MEMSF_T0)) -ge 60 ] && [ "$_MEMSF_N" -lt "${MEM_SQUEEZE_FG_MAX:-3}" ]; then
+    # 应用自己的内存：到前台满 MEM_SQUEEZE_FG_S（600）秒才压。以前满 60 秒就压：真机日志里微信读书刚启动 5 分钟内压的 5 次，4 次一分钟内
+    # 大量换回（最多一次压出去 593 页、换回 12448 页，翻页卡 2–6 秒）——书、评论还在陆续用起来，这时分不出冷热（#815 的机器）。
+    if [ "${MEM_SQUEEZE_FG:-1}" != 0 ] && [ $((mq_t - _MEMSF_T0)) -ge "${MEM_SQUEEZE_FG_S:-600}" ] && [ "$_MEMSF_N" -lt "${MEM_SQUEEZE_FG_MAX:-3}" ]; then
         case "${_MEMSF_BAD:-}" in *" $mq_f "*) ;; *)
             mem_squeeze_marked "$mq_f"
             case $? in

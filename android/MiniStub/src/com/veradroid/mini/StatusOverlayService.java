@@ -158,6 +158,15 @@ public class StatusOverlayService extends Service {
         send(ctx, enabled() ? ACTION_SHOW : ACTION_STOP);
     }
 
+    /** 刚在面板里关掉：设置文件还没更新的这几秒里 {@link #ensure} 不要按旧值又起来 */
+    private static long stoppedAt = -15000L;
+
+    /** ReaderWatch 每次看到阅读页时调：开关开着、小窗却没起来（开机时那一次没成、面板进程被回收后重起），就补起来。
+     *  以前只有“拉一下面板再收起”才会补（#844 KPW2：每次重启后时间电量都不见）。已经在的话什么都不做。 */
+    static void ensure(Context ctx) {
+        if (self == null && android.os.SystemClock.uptimeMillis() - stoppedAt > 15000L && enabled()) send(ctx, ACTION_SHOW);
+    }
+
     private boolean isOn() {
         return enabled() || android.os.SystemClock.uptimeMillis() < forceUntil;
     }
@@ -171,6 +180,7 @@ public class StatusOverlayService extends Service {
     public int onStartCommand(Intent intent, int flags, int startId) {
         String a = intent != null ? intent.getAction() : null;
         if (intent != null && intent.getBooleanExtra(EXTRA_FORCE, false)) forceUntil = android.os.SystemClock.uptimeMillis() + 15000L;
+        if (ACTION_STOP.equals(a)) { stoppedAt = android.os.SystemClock.uptimeMillis(); }
         if (ACTION_STOP.equals(a) || !isOn()) {
             stopSelf();
             return START_NOT_STICKY;

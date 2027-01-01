@@ -732,6 +732,30 @@ nocap_mount() {        # 容器里（run_in_ns），/dev 的 tmpfs 建好之后�
     echo "veradroid: healthd capability wrapper not mounted" >&2
     return 0
 }
+# 网络类型（#837–#840 “正在下载”一直不动）：PW6 的系统镜像比 k49 / legacy 早两天编，里面的以太网服务还对应用报“以太网”。微信读书的
+# 自动下载、京东读书等只认 Wi-Fi，就一直排队或当成没网。不重编镜像：镜像里那份是认得的版本时，绑上带补丁的一份
+# （字节码和 k49 / legacy 镜像里的相同，按 PW6 自己的 boot 镜像编；做法见 android/small-patches.py 的 TYPE_WIFI 一段）。
+# ETH_WIFI=0（settings.conf）：不绑，回到镜像原样。别的镜像 md5 对不上，什么都不做。
+ETHWIFI_O=system/framework/oat/arm/ethernet-service.odex
+ETHWIFI_ORIG=7f7ebed7143876963ece87f7429034f6; ETHWIFI_NEW=171482c27b6d033cc0649bdeee54c8b2
+ethwifi_md5() { [ -f "$1" ] && md5sum < "$1" 2>/dev/null | cut -c1-32; }
+ethwifi_prepare() {
+    ew_f=$SYS/ethwifi.odex
+    if [ "${ETH_WIFI:-1}" = 0 ]; then
+        grep -q " $R/$ETHWIFI_O " "${VD_MOUNTS:-/proc/mounts}" 2>/dev/null && umount "$R/$ETHWIFI_O" 2>/dev/null
+        rm -f "$ew_f"; return 0
+    fi
+    [ -f "$R/$ETHWIFI_O" ] && [ "$(ethwifi_md5 "$R/$ETHWIFI_O")" = $ETHWIFI_ORIG ] || return 0    # 已经绑着、或者是别的镜像
+    if [ "$(ethwifi_md5 "$ew_f")" != $ETHWIFI_NEW ]; then
+        [ -f $VD/bin/ethernet-service-wifi.odex.gz ] || return 0
+        gunzip -c $VD/bin/ethernet-service-wifi.odex.gz > "$ew_f.new" 2>/dev/null && [ "$(ethwifi_md5 "$ew_f.new")" = $ETHWIFI_NEW ] &&
+            chmod 644 "$ew_f.new" && mv -f "$ew_f.new" "$ew_f" || { rm -f "$ew_f.new"; t "net type: unpacking the patched ethernet service failed, image copy kept"; return 0; }
+    fi
+    if mount --bind "$ew_f" "$R/$ETHWIFI_O"; then
+        mount -o remount,ro,bind "$R/$ETHWIFI_O" 2>/dev/null; t "net type: apps see Wi-Fi (patched ethernet service bound)"
+    else t "net type: binding the patched ethernet service failed, image copy kept"; fi
+    return 0
+}
 container_start() {
     # Android 本身按原来的 0 起：重启可能是从命令监听 / 看门狗里发起的，它们已经是 -800（host_oom_protect），
     # 不能让 Android 的原生进程（installd 起的 dex2oat 等）也继承成“不能杀”
@@ -739,6 +763,7 @@ container_start() {
     alarmfix_prepare      # AlarmManager 的 timerfd（run_in_ns 绑进去）
     epwfix_prepare        # EventHub 的输入设备不挂唤醒源（run_in_ns 绑进去）
     anrfix_prepare        # ANR 不立刻杀进程：补丁版 services.jar / services.odex 绑到系统镜像上（宿主上绑，容器照抄）
+    ethwifi_prepare       # PW6 镜像：对应用报 Wi-Fi，不报以太网（同上，绑在系统镜像上）
     sysfont_prepare       # 系统字体：生成 $W/sysfont（run_in_ns 绑进去）
     hosts_prepare         # 屏蔽微信读书 RDelivery/RConfig 热更新域名（run_in_ns 绑进去）
     fstrim_defuse
@@ -894,6 +919,9 @@ weread_font_bind_one() {
     return 1
 }
 weread_fonts_bind() {   # 把用户字体（/mnt/base-us/fonts 优先，兼容单数 /mnt/base-us/font，FB #325）和 Kindle 系统原生字体（/usr/java/lib/fonts）按文件只读 bind 到 WeRead/Fonts（#487）
+    # 默认不做（12-31 查 1.9.7 / 2.0.4 / 2.1.2 三个安装包）：微信读书的字体列表是写死的加服务器下发的，根本不读这个目录，挂了也不会出现在
+    # 列表里，还在开机路上一个个挂几十个文件。想用自己的字体走“系统字体”（sysfont_*），微信读书里选“系统默认”。以后哪个版本真读了再打开。
+    [ "${WEREAD_FONTS_BIND:-0}" = 1 ] || return 0
     _wuser=${VD_USER_FONTS_DIR:-/mnt/base-us/fonts}
     _wuser2=${VD_USER_FONT_ALT_DIR:-/mnt/base-us/font}
     _wsys=${VD_SYS_FONTS_DIR:-/usr/java/lib/fonts}

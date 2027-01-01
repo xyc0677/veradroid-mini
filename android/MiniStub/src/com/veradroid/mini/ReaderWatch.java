@@ -67,9 +67,9 @@ final class ReaderWatch {
             };
             ActivityManagerNative.getDefault().registerTaskStackListener(l);
             listener = l;
-            Log.i(TAG, "tap zones: watching the top activity (reader page only)");
+            Log.i(TAG, "tap zones: watching");
         } catch (Throwable t) {
-            Log.w(TAG, "tap zones: cannot watch the top activity, zones stay app-wide: " + t);
+            Log.w(TAG, "tap zones: no task watch: " + t);
             return;
         }
         H.post(CHECK);
@@ -90,7 +90,7 @@ final class ReaderWatch {
             };
             touchObs.startWatching();
         } catch (Throwable t) {
-            Log.w(TAG, "tap zones: cannot watch touches: " + t);
+            Log.w(TAG, "tap zones: no touch watch: " + t);
         }
     }
 
@@ -106,6 +106,7 @@ final class ReaderWatch {
         } catch (Throwable e) {
             r = ReaderPage.UNKNOWN;
         }
+        if (r == ReaderPage.READER) StatusOverlayService.ensure(app);   // 开机时没起来 / 进程被回收过：进阅读页时补上（#844）
         if (r != page) { page = r; StatusOverlayService.onPage(r); }    // 时间电量小窗只在阅读页显示（#719）
         if (r == ReaderPage.OURS) {                 // 面板 / 安装提示 / 密码在最前面：它们自己盖。关掉以后不一定有通知，2 秒后再看
             H.removeCallbacks(OURS_CHECK); H.postDelayed(OURS_CHECK, 2000);
@@ -116,7 +117,7 @@ final class ReaderWatch {
         // 以前失败被吞掉、last 却记上了，之后再也不写，书架上一直没有记号（走查 0.4.125：kv 第一次开机 3 次都没有）
         if (!TapZones.cover(OWNER, r == ReaderPage.OTHER)) {
             H.removeCallbacks(OURS_CHECK); H.postDelayed(OURS_CHECK, 2000);
-            Log.w(TAG, "tap zones: could not update the off-mark, trying again in 2 s");
+            Log.w(TAG, "tap zones: mark failed, retry");
             return;
         }
         last = r;

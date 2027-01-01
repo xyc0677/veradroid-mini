@@ -743,6 +743,7 @@ readahead_on
 loopdio_on
 net_setup
 netd_hostnet_fix   # chroot（老机型全是）：换上不会在 wlan0 断开时卡死的 netd（network.sh）
+resolv_opt_setup
 boot_mark_setup    # 开机完成时容器的 init 写 $X/ctl/booted（bootwatch.sh）：boot_watch / after_boot 看文件就知道，不用每轮进容器 getprop
 type boot_heal_pre >/dev/null 2>&1 && boot_heal_pre   # 上一轮开机卡住：只清包管理缓存（bootwatch.sh）
 type media_prepare >/dev/null 2>&1 && media_prepare   # 用户在存储页点过“书和媒体放在 Kindle 空间”的开关：容器起来之前（Android 没在运行）搬文件，先拷贝核对、再删原件（media.sh）

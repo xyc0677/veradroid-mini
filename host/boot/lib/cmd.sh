@@ -1027,6 +1027,8 @@ cmd_listen() {
                      0) touch "$W/wifi.useroff" 2>/dev/null; rm -f "$W/wifi.sleepoff" "$W/wifi.idleoff"; wifi_set 0; ( status_write ) </dev/null >/dev/null 2>&1 3>&- & ;;
                      1) rm -f "$W/wifi.useroff"; wifi_set 1; ( status_write ) </dev/null >/dev/null 2>&1 3>&- & ;;
                  esac ;;
+        weread_fetch)   # 提示页的“联网下载”
+                 type weread_fetch >/dev/null 2>&1 && ( weread_fetch ) </dev/null >>"$LOG" 2>&1 3>&- & ;;
         rescan_apks)
                  type mini_rescan_apks >/dev/null 2>&1 && ( mini_rescan_apks ) </dev/null >>"$LOG" 2>&1 3>&- & ;;
         directboot)

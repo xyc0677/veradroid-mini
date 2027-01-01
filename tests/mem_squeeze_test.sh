@@ -58,7 +58,7 @@ run 'MEMFG_CG=$T/cg/vdfg; command echo 8388608 > $MEMSQ_CG/memory.limit_in_bytes
 [ "$(cat "$T/cg/vdsq/memory.limit_in_bytes")" = -1 ] || fail "going home does not lift the limit"
 # 7 闲着的腾不出多少：前台应用自己也压。分两步（#682）：先清“用过”标记，用户又翻了几页以后只压没碰过的。
 #   tick 时间 重读页数；smaps 冷KB：100 MB 匿名、其中多少没碰过
-fg='mkdir -p $T/cg/vdsf; command echo 184549376 > $T/cg/vdsf/memory.usage_in_bytes; X=$T/x; TOUCH=9000
+fg='MEM_SQUEEZE_FG_S=${FGS:-60}; mkdir -p $T/cg/vdsf; command echo 184549376 > $T/cg/vdsf/memory.usage_in_bytes; X=$T/x; TOUCH=9000
     echo20() { command echo "$1.0 1" > $T/uptime; command printf "workingset_refault %s\npswpin %s\n" "$2" "${3:-0}" > $T/vmstat; go; }
     smaps() { command printf "Referenced: %s kB\nAnonymous: 102400 kB\nReferenced: 500 kB\nAnonymous: 0 kB\n" $((102400 - $1)) > $T/p/20/smaps; }; smaps 40960; '
 run "$fg"'echo20 1000 1000; echo20 1020 9000'; [ -e "$T/p/20/clear_refs" ] && fail "marked the foreground app 20 s after it came up"
@@ -83,4 +83,7 @@ run "$fg$out"'echo20 1020 1000 8000; [ -f $W/memsf.out ] || echo EARLY; echo20 1
 grep -q 'EARLY' "$T/log" && fail "judged too early"; grep -q '7900 of 9000 pages came back within 65 s, not' "$T/log" && [ ! -e "$T/p/20/clear_refs" ] || fail "an app whose pages all came back is squeezed again: $(cat "$T/log")"
 run "$fg$out"'echo20 1065 1001 600; echo20 1130 19000 600'; grep -q '500 of 9000 pages came back within 65 s$' "$T/log" && [ -e "$T/p/20/clear_refs" ] || fail "a good squeeze stops later ones: $(cat "$T/log")"
 run "$fg$out"'command echo home > $W/memfg.cur; echo20 1065 1001 8000'; grep -q 'came back' "$T/log" && fail "judged after leaving the app"
+# 默认要在前台满 600 秒才压它自己（刚启动时压掉的很快又全换回来，翻页卡几秒）：461 秒时连标记都不清，601 秒才清
+run "FGS=600; $fg"'echo20 1000 1000; echo20 1461 9000'; [ -e "$T/p/20/clear_refs" ] && fail "foreground app marked 461 s after it came to the front"
+run "FGS=600; $fg"'echo20 1000 1000; echo20 1601 9000'; [ -e "$T/p/20/clear_refs" ] || fail "foreground app never marked after 600 s"
 echo "mem_squeeze_test: ok"
