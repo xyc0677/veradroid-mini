@@ -117,7 +117,10 @@ for d in /mnt/us/documents /mnt/base-us/documents; do
 done
 
 sync 2>/dev/null || true
-lipc-set-prop com.lab126.scanner doFullScan 1 >/dev/null 2>&1 || true
+# 只让书库重看我们自己的入口，不整库重扫：整库重扫会重建条目，书会从收藏夹里掉出来（12-11 KPW3 用户装完 Mini 有 130 本，#851）
+for _rs in "VeraDroid-Mini.sh" "VeraDroid-Mini-Update.sh" "VeraDroid-Mini-Install.sh" "VeraDroid-Mini-Uninstall.sh" "VeraDroid Mini 启动.sh" "VeraDroid Mini 安装.sh" "VeraDroid-WeRead.sh"; do
+    lipc-set-prop com.lab126.scanner reScanFile "/mnt/us/documents/$_rs" >/dev/null 2>&1 || true
+done
 [ -n "${UN_SAID:-}" ] || { screen "VeraDroid Mini 已卸载完成。" "VeraDroid Mini uninstalled."; sleep 5; }
 exit 0
 }

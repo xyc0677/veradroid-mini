@@ -39,14 +39,15 @@ appslim_vc() {
 appslim_vc_live() { adb_sh "dumpsys package $1" 2>/dev/null | tr -d '\r' 2>/dev/null | sed -n 's/^ *versionCode=\([0-9]*\).*/\1/p' | head -n 1; }
 
 # 清单里这个包、这个版本的行（第 3 列起）：appslim_rows <包> <版本号>
-# 可选第 4 列 @lowmem：仅在低内存机型（lowmem_ram）生效
+# 可选第 4 列 @lowmem：仅在低内存机型（lowmem_ram）生效；@seg：settings.conf 里写 WR_SEG=1 时不停用
 appslim_rows() {
     ar_lm=0; lowmem_ram 2>/dev/null && ar_lm=1
-    awk -v p="$1" -v vc="$2" -v lm="$ar_lm" '
+    awk -v p="$1" -v vc="$2" -v lm="$ar_lm" -v seg="${WR_SEG:-0}" '
         /^[ \t]*(#|$)/ { next }
         { sub(/[ \t]*#.*/, "") }
         $1 != p || NF < 3 { next }
         $4 == "@lowmem" && lm != 1 { next }
+        $4 == "@seg" && seg == 1 { next }
         { r = $2; lo = 0; hi = 2147483647
           if (r != "*") {
               if (r !~ /^[0-9]*-?[0-9]*$/ || r == "-") next

@@ -20,8 +20,23 @@ freezer_setup() {
     mkdir -p $FZ
 }
 fz_signal() { fis "$W/fzmode" signal; }
-freezer_enter() { freezer_setup || return 1; fz_signal || echo $$ > $FZ/tasks; }
-freezer_leave() { fz_signal || echo $$ > $W/freezer/tasks; }
+# 组还冻着就先解冻。cgroup v1 的 freezer 层级全机只有一个：完整版和 Mini 各挂各的目录，里面的 vd 其实是同一个组，
+# 上一个留下的“已冻结”会带到这一次（KPW6 内核上试过：卸载后换个目录重新挂，vd 还是 FROZEN）。
+freezer_ready() {
+    fz_signal && return 0
+    rd _fr "$FZ/freezer.state"; case "$_fr" in FROZEN|FREEZING) ;; *) return 0 ;; esac
+    echo THAWED > $FZ/freezer.state 2>/dev/null
+    t "freezer: the group was still frozen while starting Android, thawed it"
+}
+# 在 freezer 组里起一个后台程序，进程号放在 $FZ_PID（exec 链，号不变）。由子进程自己进组，启动脚本不进：以前是脚本先进组、
+# fork 完再出来，组要是冻着，脚本当场被冻住，既不报错也不退出，屏幕停在启动画面，只能长按电源
+# （KPW6 2027-01-01 诊断：完整版冻着时启动 Mini，日志停在容器启动前；#850）。
+freezer_spawn() {
+    _fzt=/dev/null
+    freezer_setup && { freezer_ready; fz_signal || _fzt=$FZ/tasks; }
+    sh -c 'echo $$ > "$0" 2>/dev/null; exec "$@"' "$_fzt" "$@" </dev/null >>$LOG 2>&1 &
+    FZ_PID=$!
+}
 freezer_state() {   # 输出和以前的 cat 一样；自己不再起 cat（调用的地方多半还套着 $(...)，那一次子 shell 还在）
     if fz_signal; then rd _fzs "$FZ/state" || { echo THAWED; return 0; }
     else rd _fzs "$FZ/freezer.state" || return 1; fi

@@ -675,7 +675,7 @@ host_oom_protect() {
         ho_p=; [ -r "$W/$ho_n.pid" ] && { read -r ho_p < "$W/$ho_n.pid"; } 2>/dev/null
         case "$ho_p" in ''|*[!0-9]*) continue ;; esac
         ho_a=; [ -r "/proc/$ho_p/oom_score_adj" ] && { read -r ho_a < "/proc/$ho_p/oom_score_adj"; } 2>/dev/null
-        [ "$ho_a" = "${HOST_OOM_ADJ--800}" ] || echo "${HOST_OOM_ADJ--800}" > /proc/$ho_p/oom_score_adj 2>/dev/null
+        [ "$ho_a" = "${HOST_OOM_ADJ--800}" ] || echo "${HOST_OOM_ADJ--800}" 2>/dev/null > /proc/$ho_p/oom_score_adj
     done
     return 0
 }

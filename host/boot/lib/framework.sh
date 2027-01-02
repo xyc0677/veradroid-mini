@@ -762,8 +762,8 @@ pm_pending_guard() {
 #   2. 任意 1 个文件消失（含瞬态文件）或 fw_tidy_crash 挪走 1 个 *_crash_* 文件就 doFullScan 1，导致 PW3 等机型退出后持续重建索引、耗尽电量。
 # 现在：暂停 Kindle 界面时后台拍一份 (mtime|size|path) 文件指纹快照（fw_docs_mark -> docs.snap）；回来时再拍一份当前快照做精确差集：
 #   - 未来时间戳或时钟跳变但未改动的文件 (mtime, size) 完全不变，diff 为 0；
-#   - 新增 / 修改 / 删除合计 <= 30 个时全部走单文件 reScanFile，绝不触发整库 doFullScan 1；
-#   - 仅当真正批量变动 > 30 个文件时才回退 doFullScan 1。没有任何变化就什么都不做。
+#   - 新增 / 修改 / 删除合计 <= 100 个时全部走单文件 reScanFile，绝不触发整库 doFullScan 1；
+#   - 仅当真正批量变动 > 100 个文件时才回退 doFullScan 1。没有任何变化就什么都不做。
 fw_docs_snap() { # <base_dir> <out_file>
     _fds_b=$1; _fds_o=$2
     [ -d "$_fds_b/documents" ] || { : > "$_fds_o" 2>/dev/null; return 0; }
@@ -824,6 +824,37 @@ fw_scanner_wait() {
         [ $(( $(_fw_now_s) - _fsw_t0 )) -ge "$_fsw_max" ] && { t "fw: kindle scanner still not answering after ${_fsw_max}s, sending the rescans anyway"; return 1; }
         sleep 3
     done
+}
+# Kindle 书库数据库（cc.db：书、收藏夹、上次阅读时间）。框架每次启动时先清空里面的 DBOK 表（“标成坏的”），表结构检查 / 升级完才写回一行；
+# 正好在这中间把框架停掉，标记就一直是坏的，下次可能被当成坏库重建，收藏夹和阅读记录全没（#851，KPW4 重启后丢收藏夹）。
+# 停 Kindle 界面之前先等它写完（最多 10 秒；查不了就不等）。另外记一行收藏夹数量（只有数字），前后一比就知道是哪一步少的。
+fw_ccdb_q() { _fw_tmo 3 sqlite3 "${FW_CC_DB:-/var/local/cc.db}" "$1" 2>/dev/null; }
+fw_ccdb_count() { fw_ccdb_q "select count(distinct i_collection_uuid)||' collections, '||count(*)||' books in them' from Collections"; }
+fw_ccdb_wait() {
+    command -v sqlite3 >/dev/null 2>&1 && [ -f "${FW_CC_DB:-/var/local/cc.db}" ] || return 0
+    _cw_i=0
+    while [ "$(fw_ccdb_q 'select count(*) from DBOK')" = 0 ]; do
+        [ $_cw_i -ge ${FW_CCDB_MAX:-20} ] && { t "fw: !!! library database still marked not ready, going on"; break; }
+        _cw_i=$((_cw_i + 1)); usleep 500000 2>/dev/null || sleep 1
+    done
+    [ $_cw_i = 0 ] || t "fw: waited for the library database to become ready ($_cw_i checks)"
+    _cw_n=$(fw_ccdb_count); [ -z "$_cw_n" ] || t "fw: library before pausing: $_cw_n"
+    return 0
+}
+# Kindle 自己的黑夜模式（#846）：窗口管理器的 epdcMode=Y8INV，屏幕控制器把送去的画面整个反过来。带着它进 Android，白天模式就成了黑底，
+# 打开 Android 的夜间模式反而变白底。暂停界面前切回 Y8、记个号（要在冻住 awesome 之前），回 Kindle 时还原。
+fw_night_off() {
+    [ "$(_fw_tmo 3 lipc-get-prop com.lab126.winmgr epdcMode 2>/dev/null)" = Y8INV ] || return 0
+    : > "$FWD/epdc.inv"
+    if _fw_tmo 5 lipc-set-prop com.lab126.winmgr epdcMode Y8 2>/dev/null; then t "fw: Kindle dark mode switched off while Android runs"
+    else t "fw: !!! Kindle dark mode could not be switched off, colours may be inverted in Android"; fi
+    return 0
+}
+fw_night_restore() {
+    [ -f "$FWD/epdc.inv" ] || return 0
+    _fw_tmo 5 lipc-set-prop com.lab126.winmgr epdcMode Y8INV 2>/dev/null && t "fw: Kindle dark mode back on" || t "fw: !!! Kindle dark mode could not be restored"
+    rm -f "$FWD/epdc.inv"
+    return 0
 }
 fw_docs_rescan() { # W dm0 dm1（回来以后脱离出来的那个子 shell 里跑）
     fdr_w=$1; fdr_full=
@@ -909,7 +940,7 @@ fw_docs_rescan() { # W dm0 dm1（回来以后脱离出来的那个子 shell 里�
         [ $((fdr_n + fdr_gone_n)) -le 3 ] && fdr_sample="${fdr_sample:+$fdr_sample, }-$fdr_f"
     done < "$fdr_w/docs.gone"
     fdr_total=$((fdr_n + fdr_gone_n))
-    [ "$fdr_total" -gt 30 ] && fdr_full="$fdr_n changed, $fdr_gone_n removed"
+    [ "$fdr_total" -gt 100 ] && fdr_full="$fdr_n changed, $fdr_gone_n removed"
     if [ -z "$fdr_full" ] && [ "$fdr_total" -gt 0 ]; then
         while IFS= read -r fdr_f; do
             [ -n "$fdr_f" ] || continue
@@ -929,6 +960,7 @@ fw_docs_rescan() { # W dm0 dm1（回来以后脱离出来的那个子 shell 里�
     fi
     fw_index_note "${fdr_n:-0}" "${fdr_gone_n:-0}" "${fdr_full:+1}"
     rm -f "$fdr_w/docs.mark" "$fdr_w/docs.list" "$fdr_w/docs.list.t" "$fdr_w/docs.snap" "$fdr_w/docs.snap.t" "$fdr_w/docs.snap.now" "$fdr_w/docs.new" "$fdr_w/docs.gone"
+    _cw_n=$(fw_ccdb_count); [ -z "$_cw_n" ] || t "fw: library after returning: $_cw_n"
     return 0
 }
 # 每次回 Kindle 记一行 Kindle 索引的状态（#543 / #578 “回 Kindle 后一直重建索引”：现有诊断分不清是我们让它从头再来、
@@ -979,6 +1011,8 @@ framework_stop() {
     # pillow、awesome、触摸都停着却没人恢复。
     : > $FWD/stopped; rm -f $FWD/stopdone; touch $FWD/paused
     stat -c %Y /mnt/base-us/documents > $W/docs.mtime 2>/dev/null      # 回到 Kindle 时用来判断书库目录有没有变过
+    fw_ccdb_wait
+    fw_night_off
     fw_docs_mark                                                          # 回来时只重扫变过的文件（fw_docs_rescan）
     echo "|/bin/true" > /proc/sys/kernel/core_pattern
     t "fw: screen saved"
@@ -1483,6 +1517,7 @@ framework_start() {
         fw_rlog "kindle ui resumed ($(( $(_fw_now_s) - ${FW_T0:-$(_fw_now_s)} ))s since the return began)"
     fi
     [ -f $FWD/core_pattern ] && cat $FWD/core_pattern > /proc/sys/kernel/core_pattern
+    fw_night_restore
     rm -rf $FWD
     # Android 运行期间 Kindle 的索引服务是停的：这期间传进 documents 的书，回来以后要让它整库重扫一次才会出现在书库里
     dm0=$(cat $W/docs.mtime 2>/dev/null); dm1=$(stat -c %Y /mnt/base-us/documents 2>/dev/null); rm -f $W/docs.mtime

@@ -1296,7 +1296,7 @@ RDME
     ! ab_stopping && [ -f "$W/swapfile.defer" ] && ( sleep 180 </dev/null >/dev/null 2>&1; ab_stopping && exit 0; [ -s $W/pid ] || exit 0
         exec >>$LOG 2>&1; swapfile_late ) </dev/null >/dev/null 2>&1 &
     # 启动镜像不压缩的副本（squashfs.sh）：开机 3 分钟后、低优先级做一次（已有就立刻返回）
-    ! ab_stopping && type sqsh_hot_prepare >/dev/null 2>&1 && ( sleep 180; ab_stopping && exit 0; read -r hp_me _ < /proc/self/stat; renice 19 "$hp_me" >/dev/null 2>&1; sqsh_hot_prepare ) </dev/null >>$LOG 2>&1 &
+    ! ab_stopping && type sqsh_hot_prepare >/dev/null 2>&1 && ( sleep 180; ab_stopping && exit 0; read -r hp_me _ < /proc/self/stat; renice 19 "$hp_me" >/dev/null 2>&1; sqsh_hot_prepare; ab_stopping || sqsh_hotlib_prepare ) </dev/null >>$LOG 2>&1 &
 }
 
 # 微信读书自己下载的升级安装包（#167：升级提示一来就下载几十 MB，存储本来就小）：开机后删掉它目录和“下载”里名字带

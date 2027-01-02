@@ -131,11 +131,11 @@ printf 'lock\n' > "$T3/base/documents/transient.lck"
     grep -q 'reScanFile /mnt/us/documents/future_book_2.azw3' "$T3/lipc.log" || exit 37
     grep -q 'reScanFile /mnt/us/documents/future_book_3.azw3' "$T3/lipc.log" || exit 38
 
-    # 3d: Bulk > 30 genuine additions -> triggers doFullScan 1
+    # 3d: Bulk > 100 genuine additions -> triggers doFullScan 1
     fw_docs_snap "$FW_DOCS_BASE" "$W/docs.snap"
     : > "$W/docs.mark"
     j=1
-    while [ "$j" -le 32 ]; do
+    while [ "$j" -le 102 ]; do
         printf 'bulk %s\n' "$j" > "$T3/base/documents/bulk_${j}.epub"
         j=$((j + 1))
     done

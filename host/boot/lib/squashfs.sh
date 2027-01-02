@@ -141,7 +141,7 @@ sqsh_hot_prepare() {
     _hp_img=$(sqsh_find_image) || return 0
     grep -q " $R/system squashfs " /proc/mounts 2>/dev/null || [ -f "$W/sqsh.mounted" ] || return 0
     _hp_d=$(sqsh_hot_dir "$_hp_img") || return 0
-    for _hp_o in "$SYS"/hotboot/*; do [ -d "$_hp_o" ] && [ "$_hp_o" != "$_hp_d" ] && rm -rf "$_hp_o"; done
+    for _hp_o in "$SYS"/hotboot/*; do [ -d "$_hp_o" ] && [ "$_hp_o" != "$_hp_d" ] && [ "$_hp_o" != "$_hp_d-lib" ] && rm -rf "$_hp_o"; done
     [ -f "$_hp_d/.complete" ] && return 0
     # 系统镜像挂在宿主上就直接读；挂在容器自己的挂载命名空间里（老机型）就从容器 init 的 /proc/<pid>/root 读
     _hp_src=$R/system/framework/arm; _hp_mf=/proc/mounts
@@ -166,6 +166,58 @@ sqsh_hot_prepare() {
         fi
     fi
     rm -rf "$_hp_d.tmp" "$_hp_d"; t "[sqsh] hotboot: copy failed${_hp_bad:+ ($_hp_bad differs)}, boot image stays compressed"
+    return 0
+}
+# 系统库（/system/lib，约 60 MB）同样的不压缩副本（$SYS/hotboot/<镜像大小-时间>-lib/）：KT2（256 MB，0.4.140 用户日志）启动镜像已经不压缩，
+# 两天仍有 233 万次主缺页，系统库被挤出缓存后每次缺页还是要解压。从镜像另外只读挂一份来拷（/system/lib 上可能已经绑着补丁过的库）。
+# hw/、libvdshim.so、alarmfix / epwfix 照旧绑在它上面。拷完要还剩 300 MB；以后剩余不到 100 MB 时开机删掉副本还给用户。SQSH_HOTLIB=0 关掉。
+sqsh_hotlib_bind() { # $1 = 镜像文件  $2 = 1（在容器的挂载命名空间里）
+    _sl_d=$(sqsh_hot_dir "$1") || return 0; _sl_d=$_sl_d-lib
+    [ -f "$_sl_d/.complete" ] && [ -d "$R/system/lib" ] || return 0
+    grep -q " $R/system/lib " /proc/mounts 2>/dev/null && return 0
+    if [ "$2" != 1 ]; then
+        _sl_free=$(df -k "$SYS" 2>/dev/null | awk 'NR == 2 {print $4}')
+        if [ "${SQSH_HOTBOOT:-1}" != 1 ] || [ "${SQSH_HOTLIB:-1}" != 1 ] || [ "${_sl_free:-999999}" -lt "${SQSH_HOTLIB_MIN:-102400}" ] 2>/dev/null; then
+            rm -rf "$_sl_d"; t "[sqsh] hotlib: copy removed (free ${_sl_free:-?} KB)"; return 0
+        fi
+    fi
+    if mount --bind "$_sl_d" "$R/system/lib" 2>/dev/null; then
+        mount -o remount,ro,bind "$R/system/lib" 2>/dev/null || true     # 和镜像一样只读
+        [ "$2" = 1 ] || t "[sqsh] system libraries served uncompressed from ${_sl_d#$SYS/}"
+    fi
+    return 0
+}
+sqsh_hotlib_prepare() { # 开机完成后后台调，排在 sqsh_hot_prepare 后面
+    [ "${SQSH_HOTBOOT:-1}" = 1 ] && [ "${SQSH_HOTLIB:-1}" = 1 ] || return 0
+    _lp_img=$(sqsh_find_image) || return 0
+    [ -f "$W/sqsh.mounted" ] || return 0
+    _lp_d=$(sqsh_hot_dir "$_lp_img") || return 0; _lp_d=$_lp_d-lib
+    [ -f "$_lp_d/.complete" ] && return 0
+    _lp_dev=; [ -r "$W/sqsh.loop" ] && read -r _lp_dev < "$W/sqsh.loop" 2>/dev/null
+    [ -n "$_lp_dev" ] && [ -b "$_lp_dev" ] || return 0
+    _lp_m=$W/sqsh.src; mkdir -p "$_lp_m" || return 0
+    mount -t squashfs -o ro "$_lp_dev" "$_lp_m" 2>/dev/null || { rmdir "$_lp_m" 2>/dev/null; return 0; }
+    _lp_need=$(du -sk "$_lp_m/lib" 2>/dev/null | awk '{print $1}'); _lp_free=$(df -k "$SYS" 2>/dev/null | awk 'NR == 2 {print $4}')
+    _lp_ok=0
+    case "${_lp_need:-x}${_lp_free:-x}" in
+        *[!0-9]*) ;;
+        *) if [ $((_lp_free - _lp_need)) -lt "${SQSH_HOTLIB_RESERVE:-307200}" ]; then
+               t "[sqsh] hotlib: not enough room (need $_lp_need KB, free $_lp_free KB), libraries stay compressed"
+           else
+               rm -rf "$_lp_d.tmp" "$_lp_d"
+               if mkdir -p "$_lp_d.tmp" && cp -a "$_lp_m/lib"/. "$_lp_d.tmp"/ 2>/dev/null && sync; then
+                   _lp_ok=1
+                   for _lp_f in "$_lp_m/lib"/* "$_lp_m/lib"/*/*; do
+                       [ -f "$_lp_f" ] || continue
+                       cmp -s "$_lp_f" "$_lp_d.tmp/${_lp_f#"$_lp_m"/lib/}" || { _lp_ok=0; break; }
+                   done
+               fi
+               if [ "$_lp_ok" = 1 ] && mv "$_lp_d.tmp" "$_lp_d" && : > "$_lp_d/.complete"; then
+                   t "[sqsh] hotlib: uncompressed library copy ready ($_lp_need KB), used from the next start"
+               else rm -rf "$_lp_d.tmp" "$_lp_d"; t "[sqsh] hotlib: copy failed, libraries stay compressed"; fi
+           fi ;;
+    esac
+    umount "$_lp_m" 2>/dev/null || umount -l "$_lp_m" 2>/dev/null; rmdir "$_lp_m" 2>/dev/null
     return 0
 }
 sqsh_mount() {
@@ -194,6 +246,7 @@ sqsh_mount() {
     fi
     : > "$W/sqsh.mounted" 2>/dev/null || true
     sqsh_hot_bind "$_sq_img" "$_sq_in_ns"
+    sqsh_hotlib_bind "$_sq_img" "$_sq_in_ns"
 
     # Bind-mount writable RAM copy of build.prop so props_apply / memory.sh work transparently
     if [ -f "$R/system/build.prop" ]; then
@@ -278,6 +331,8 @@ sqsh_umount() {
         "$R/system/lib/libvdshim.so" \
         "$R/system/lib/hw/hwcomposer.kindle.so" \
         "$R/system/lib/hw" \
+        "$R/system/lib" \
+        "$W/sqsh.src" \
         "$R/system/bin/netd"; do
         grep -q " $_mp " /proc/mounts 2>/dev/null && { umount "$_mp" 2>/dev/null || umount -l "$_mp" 2>/dev/null || true; }
     done

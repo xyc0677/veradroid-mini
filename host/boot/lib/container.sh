@@ -772,14 +772,13 @@ container_start() {
     docs_snapshot         # 开机完成后 after_boot 拿它核对 Kindle 书库（docs_verify）
     type media_snapshot >/dev/null 2>&1 && media_snapshot   # 同样记下 VeraDroid-Media 各目录的文件个数（media_verify）
     if [ -f $SYS/data/system/uiderrors.txt ]; then wc -l < $SYS/data/system/uiderrors.txt | tr -d ' ' > $W/uiderr.lines; else echo 0 > $W/uiderr.lines; fi
+    t "container: starting"     # 卡在启动前时，日志能分清是上面的准备还是下面的启动（#850）
     if hostns; then
         # 先进 freezer 组再 fork（port of c1f3b033）：以前只 freezer_setup，内核有 cgroup freezer 时“冻结”的是一个空组、Android 在屏保里
         # 照跑。现在的老机型内核（3.0 没有 cgroup、4.1 没有 freezer）都是信号模式（按 chroot_pids 发 SIGSTOP），freezer_enter 不做事；
         # 以后哪个固件的内核带了 freezer，这里就不会再漏。
-        freezer_setup && freezer_enter
-        setsid unshare -m sh $VD/boot/veradroid.sh --in-chroot "$KFB_TOUCH" "$KFB_KEYS_VIRT" "$KFB_KEYS" </dev/null >>$LOG 2>&1 &
-        P=$!                                      # exec 链（unshare -> sh -> pivot_init -> /init）保持同一个 PID
-        [ -d $FZ ] && freezer_leave
+        freezer_spawn setsid unshare -m sh $VD/boot/veradroid.sh --in-chroot "$KFB_TOUCH" "$KFB_KEYS_VIRT" "$KFB_KEYS"
+        P=$FZ_PID                                      # exec 链（unshare -> sh -> pivot_init -> /init）保持同一个 PID
         _hc_i=0
         while [ $_hc_i -lt 5 ]; do
             kill -0 "$P" 2>/dev/null || { t "container exited early in hostns (pid $P)"; return 1; }
@@ -791,17 +790,16 @@ container_start() {
         t "container started (mount namespace only, no pid namespace): init=$P"
         return 0
     fi
-    # 本进程先进 freezer 组再 fork，容器的进程都在组里；fork 完回到根组
-    freezer_setup && freezer_enter
-    unshare -m -u -i -n -p -f -- sh $VD/boot/veradroid.sh --in-ns "$KFB_TOUCH" "$KFB_KEYS_VIRT" "$KFB_KEYS" </dev/null >>$LOG 2>&1 &
-    UPID=$!
-    [ -d $FZ ] && freezer_leave
+    # 子进程先进 freezer 组再 exec，容器的进程都在组里（freeze.sh freezer_spawn）
+    freezer_spawn unshare -m -u -i -n -p -f -- sh $VD/boot/veradroid.sh --in-ns "$KFB_TOUCH" "$KFB_KEYS_VIRT" "$KFB_KEYS"
+    UPID=$FZ_PID
     P=
     # 每 50 毫秒看一次（以前 200 毫秒），最多仍是 2 秒（同完整版）
     for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40; do
         read -r P _ < /proc/$UPID/task/$UPID/children 2>/dev/null
         [ -n "$P" ] && break
         usleep 50000
+        freezer_ready
     done
     [ -n "$P" ] || { t "container did not start"; return 1; }
     echo $P > $W/pid
